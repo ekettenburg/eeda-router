@@ -12,7 +12,8 @@
 #
 # Results: results/<timestamp>/*.log (full logs), results/<timestamp>/results.jsonl, results/latest.jsonl
 set -uo pipefail
-. "$(dirname "$0")/env.sh"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${EEDA_ENV:-$HERE/env.sh}"      # eeda-topo points EEDA_ENV at its own env.sh and reuses this script
 cd "$ROOT"
 JOBS="$(nproc 2>/dev/null || echo 4)"; MODES=(); BOARDS=(); LIMIT=1800; MIN=""
 while [ $# -gt 0 ]; do
@@ -31,7 +32,7 @@ EXTRA=("$@")
 [ ${#MODES[@]} -eq 0 ] && MODES=(all)
 # biggest boards first so the long runs start early
 [ ${#BOARDS[@]} -eq 0 ] && BOARDS=(hackrf-one coldfire lily58-pro pic-programmer)
-[ -x build/bench ] || scripts/build.sh
+[ -x build/bench ] || "$ROOT/scripts/build.sh"
 STAMP="$(date +%Y%m%d-%H%M%S)"; OUT="results/$STAMP"; mkdir -p "$OUT"
 export OUT LIMIT
 run_one() {  # board mode extra...
@@ -50,4 +51,4 @@ for b in "${BOARDS[@]}"; do for m in "${MODES[@]}"; do printf '%s\0%s\0' "$b" "$
   | xargs -0 -n 2 -P "$JOBS" bash -c 'run_one "$0" "$1" '"$(printf '%q ' "${EXTRA[@]}")"
 grep -h '^RESULT ' "$OUT"/*.log | sed 's/^RESULT //' > "$OUT/results.jsonl"
 cp "$OUT/results.jsonl" results/latest.jsonl
-python3 scripts/report.py "$OUT/results.jsonl" ${MIN:+--min "$MIN"}
+python3 "$HERE/report.py" "$OUT/results.jsonl" ${MIN:+--min "$MIN"}

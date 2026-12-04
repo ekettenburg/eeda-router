@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Smoke test: pic-programmer in every mode; checks score, hand-copper preservation and no new DRC.
 set -euo pipefail
-. "$(dirname "$0")/../scripts/env.sh"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "${EEDA_ENV:-$HERE/../scripts/env.sh}"      # eeda-topo reuses this test with EEDA_ENV set
 cd "$ROOT"
 scripts/build.sh >/dev/null
 B=boards/pic-programmer/pic-programmer.kicad_pro
