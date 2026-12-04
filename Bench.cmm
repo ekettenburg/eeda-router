@@ -6,11 +6,36 @@ use Score;
 
 // eeda-router bench: route a board with the A* router and print one RESULT line (score 0-100, see docs/scoring.md).
 //   bench BOARD.kicad_pcb|.kicad_pro [--mode all|unrouted|half|nets:A,B|conn:NET#k|measure:FILE] [--baseline FILE] [--ses FILE] [--out FILE.kicad_pcb]
+//         [--o key=value]...   router options (numbers, true/false or text), e.g. --o viaMm=6 --o nounvia=true
+//   EEDA_BENCH_LOG=1 prints the router's log lines.
+
+fn opts(a: List) -> Data {
+    o = {"order": "short"};
+    k = 2;
+    while ((k + 1) < a.length()) {
+        if (a.get(k) == "--o") {
+            s = ("" + a.get((k + 1)));
+            kv = s.split("=");
+            if (kv.length() == 2) {
+                v = ("" + kv.get(1));
+                if (v == "true") { o.set(kv.get(0), true); } else { if (v == "false") { o.set(kv.get(0), false); } else {
+                    o.set(kv.get(0), Score.toF(v, -1.0));
+                    if (Score.toF(v, -1.0) != Score.toF(v, -2.0)) { o.set(kv.get(0), v); }
+                } }
+            }
+            k++;
+        }
+        k++;
+    }
+    return o;
+}
 
 fn main() {
-    ctx = Score.setup(Sys.args());
+    a = Sys.args();
+    ctx = Score.setup(a);
     if (ctx.get("done") == true) { return 0.0; }
-    AutoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), {"order": "short"});
+    st = AutoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), opts(a));
+    if (not empty(Sys.env("EEDA_BENCH_LOG"))) { for ln in st.get("log") { Console.println(("log: " + ln)); } }
     Score.finish(ctx, "astar", {});
     return 0.0;
 }
