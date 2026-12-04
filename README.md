@@ -10,7 +10,7 @@ repository of its own: it runs standalone on KiCad boards, is scored 0-100 again
 * **Scopes**: route everything, only what is open (hand-routed copper stays), one net or a group of nets (rip up and redo), or a single
   connection. See [docs/api.md](docs/api.md).
 * **Bench** (`Bench.cmm`, `src/Score.cmm`): routes a board and prints a score from 0 to 100. [docs/scoring.md](docs/scoring.md)
-* **Boards** (`boards/`): pic-programmer, lily58-pro, coldfire, hackrf-one with reference baselines. [docs/testing.md](docs/testing.md)
+* **Boards** (`boards/`): pic-programmer, lily58-pro, coldfire, hackrf-one with reference baselines. [docs/testing.md](docs/testing.md) Latest scores: [docs/results.md](docs/results.md).
 * **References** (`reference/`): WeaveEngine and Freerouting as git submodules, for comparison only (both GPL; nothing is copied from them).
 
 ## Quick start
@@ -38,7 +38,7 @@ src/SesIn.cmm          Specctra session reader (lines, arcs, vias)
 src/Score.cmm          loading, partial-board preparation, measuring, scoring, the shared bench command line
 boards/<name>/         board, project, DSN, weave.ses (reference session), baseline.json
 scripts/               build, run-parallel, report, baseline, env
-docs/                  architecture, api, scoring, testing, integration
+docs/                  architecture, api, scoring, testing, integration, results
 reference/             WeaveEngine, freerouting (submodules)
 tests/                 smoke test, ExtRoute test
 TODO.md                open work

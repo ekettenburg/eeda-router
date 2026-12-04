@@ -3,6 +3,7 @@
 Scores are from `scripts/run-parallel.sh`; see docs/testing.md. Keep a line with the date and numbers when something changes.
 
 ## Quality (score)
+- [ ] latest: mean 91.8 (docs/results.md): coldfire 19 open, hackrf-one 14 open (mostly plane joins), vias 355 / 723 vs WeaveEngine 189 / 380
 - [ ] hand-routed baselines for the four boards (originals from the upstream projects) so the bonus compares with hand routing too
 - [ ] Freerouting baselines (`reference/freerouting`, needs a JDK): `scripts/baseline.py BOARD freerouting SES`
 - [ ] coldfire / hackrf-one: complete without the second pass; fewer vias (WeaveEngine: 189 / 380)
