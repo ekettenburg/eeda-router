@@ -1,0 +1,618 @@
+class Route;
+use Obs;
+use Geo;
+use Mx;
+
+// Constraint-aware path finding. Every candidate segment is checked against the native obstacle index with
+// the net's clearance and the *track width in use*, so the router can only ever produce DRC-clean copper.
+//   path(...)      -> flat point list [x0,y0,x1,y1,...] or [] when blocked
+//   pairPath(...)  -> two paths for a differential pair routed as a coupled centerline
+
+fn sgn(v: Float) -> Float {
+    if (v > 0.0) { return 1.0; }
+    if (v < 0.0) { return -1.0; }
+    return 0.0;
+}
+
+fn free(oid: Int, layer: Int, net: Int, clr: Float, hw: Float, x1: Float, y1: Float, x2: Float, y2: Float) -> Bool {
+    return Obs.free(oid, layer, net, x1, y1, x2, y2, hw, clr, 0);
+}
+
+fn polyFree(oid: Int, layer: Int, net: Int, clr: Float, hw: Float, pts: List) -> Bool {
+    k = 0;
+    n = pts.length();
+    while ((k + 3) < n) {
+        if (not free(oid, layer, net, clr, hw, pts.get(k), pts.get((k + 1)), pts.get((k + 2)), pts.get((k + 3)))) { return false; }
+        k = (k + 2);
+    }
+    return true;
+}
+
+fn candidates(sx: Float, sy: Float, tx: Float, ty: Float) -> List {
+    dx = (tx - sx);
+    dy = (ty - sy);
+    adx = Math.abs(dx);
+    ady = Math.abs(dy);
+    m = Math.min(adx, ady);
+    ux = sgn(dx);
+    uy = sgn(dy);
+    out = [];
+    out.add([sx, sy, (sx + (ux * m)), (sy + (uy * m)), tx, ty]);          // diagonal first
+    out.add([sx, sy, (tx - (ux * m)), (ty - (uy * m)), tx, ty]);          // diagonal last
+    out.add([sx, sy, tx, sy, tx, ty]);                                   // horizontal then vertical
+    out.add([sx, sy, sx, ty, tx, ty]);                                   // vertical then horizontal
+    return out;
+}
+
+// merge collinear points
+fn simplify(pts: List) -> List {
+    n = pts.length();
+    if (n <= 4) { return pts; }
+    out = [pts.get(0), pts.get(1)];
+    k = 2;
+    while (k < (n - 2)) {
+        ax = out.get((out.length() - 2));
+        ay = out.get((out.length() - 1));
+        bx = pts.get(k);
+        by = pts.get((k + 1));
+        cx = pts.get((k + 2));
+        cy = pts.get((k + 3));
+        cr = (((bx - ax) * (cy - by)) - ((by - ay) * (cx - bx)));
+        if (Math.abs(cr) > 0.000001) { out.add(bx); out.add(by); }
+        k = (k + 2);
+    }
+    out.add(pts.get((n - 2)));
+    out.add(pts.get((n - 1)));
+    return out;
+}
+
+// ---- binary heap (min) on parallel lists ------------------------------------------------------
+fn heapPush(hk: List, hv: List, key: Float, val: Int) {
+    hk.add(key);
+    hv.add(val);
+    i = (hk.length() - 1);
+    go = true;
+    while ((i > 0) and go) {
+        p = ((i - 1) / 2);
+        if (hk.get(p) > hk.get(i)) {
+            tk = hk.get(p); tv = hv.get(p);
+            hk.set(p, hk.get(i)); hv.set(p, hv.get(i));
+            hk.set(i, tk); hv.set(i, tv);
+            i = p;
+        } else { go = false; }
+    }
+}
+
+fn heapPop(hk: List, hv: List) -> Int {
+    top = hv.get(0);
+    n = (hk.length() - 1);
+    hk.set(0, hk.get(n)); hv.set(0, hv.get(n));
+    hk.remove(n); hv.remove(n);
+    i = 0;
+    go = true;
+    while (go) {
+        l = ((2 * i) + 1);
+        r = (l + 1);
+        m = i;
+        if (l < n) { if (hk.get(l) < hk.get(m)) { m = l; } }
+        if (r < n) { if (hk.get(r) < hk.get(m)) { m = r; } }
+        if (m != i) {
+            tk = hk.get(m); tv = hv.get(m);
+            hk.set(m, hk.get(i)); hv.set(m, hv.get(i));
+            hk.set(i, tk); hv.set(i, tv);
+            i = m;
+        } else { go = false; }
+    }
+    return top;
+}
+
+// Grid A* with 8 directions inside a window around the endpoints. Returns flat points or [].
+fn astar(oid: Int, layer: Int, net: Int, clr: Float, hw: Float, sx: Float, sy: Float, tx: Float, ty: Float, margin: Float, pitchIn: Float) -> List {
+    pitch = pitchIn;
+    x0 = (Math.min(sx, tx) - margin);
+    y0 = (Math.min(sy, ty) - margin);
+    x1 = (Math.max(sx, tx) + margin);
+    y1 = (Math.max(sy, ty) + margin);
+    w = (Mx.toInt(((x1 - x0) / pitch)) + 2);
+    h = (Mx.toInt(((y1 - y0) / pitch)) + 2);
+    while ((w * h) > 250000) { pitch = (pitch * 1.25); w = (Mx.toInt(((x1 - x0) / pitch)) + 2); h = (Mx.toInt(((y1 - y0) / pitch)) + 2); }
+    // grid anchored on the start point so the route leaves the start exactly
+    ox = (sx - (Mx.toInt(((sx - x0) / pitch)) * pitch));
+    oy = (sy - (Mx.toInt(((sy - y0) / pitch)) * pitch));
+    gx0 = Mx.toInt((((sx - ox) / pitch) + 0.5));
+    gy0 = Mx.toInt((((sy - oy) / pitch) + 0.5));
+    gtx = Mx.toInt((((tx - ox) / pitch) + 0.5));
+    gty = Mx.toInt((((ty - oy) / pitch) + 0.5));
+    if ((gtx < 0) or ((gty < 0) or ((gtx >= w) or (gty >= h)))) { return []; }
+    n = (w * h);
+    g = [];
+    came = [];
+    i = 0;
+    while (i < n) { g.add(1000000000.0); came.add(-1); i++; }
+    start = ((gy0 * w) + gx0);
+    goal = ((gty * w) + gtx);
+    g.set(start, 0.0);
+    hk = [];
+    hv = [];
+    heapPush(hk, hv, 0.0, start);
+    dxs = [1, -1, 0, 0, 1, 1, -1, -1];
+    dys = [0, 0, 1, -1, 1, -1, 1, -1];
+    found = false;
+    expansions = 0;
+    while ((hk.length() > 0) and ((not found) and (expansions < 60000))) {
+        cur = heapPop(hk, hv);
+        expansions++;
+        gcy0 = (cur / w);
+        gcx0 = (cur - (gcy0 * w));
+        gox = (ox + (gcx0 * pitch));
+        goy = (oy + (gcy0 * pitch));
+        atg = false;
+        if (Geo.dist(gox, goy, tx, ty) < (pitch * 1.6)) {
+            if ((cur == goal) or free(oid, layer, net, clr, hw, gox, goy, tx, ty)) { atg = true; goal = cur; }
+        }
+        if (atg) { found = true; } else {
+            cy = (cur / w);
+            cx = (cur - (cy * w));
+            gc = g.get(cur);
+            ccx = (ox + (cx * pitch));
+            ccy = (oy + (cy * pitch));
+            k = 0;
+            while (k < 8) {
+                nx = (cx + dxs.get(k));
+                ny = (cy + dys.get(k));
+                if ((nx >= 0) and ((ny >= 0) and ((nx < w) and (ny < h)))) {
+                    ni = ((ny * w) + nx);
+                    step = 1.0;
+                    if (k >= 4) { step = 1.41421356; }
+                    ng = (gc + step);
+                    // turn penalty keeps routes straight
+                    pc = came.get(cur);
+                    if (pc >= 0) {
+                        py = (pc / w);
+                        px = (pc - (py * w));
+                        if (((cx - px) != dxs.get(k)) or ((cy - py) != dys.get(k))) { ng = (ng + 0.05); }
+                    }
+                    if (ng < g.get(ni)) {
+                        nxx = (ox + (nx * pitch));
+                        nyy = (oy + (ny * pitch));
+                        if (free(oid, layer, net, clr, hw, ccx, ccy, nxx, nyy)) {
+                            g.set(ni, ng);
+                            came.set(ni, cur);
+                            hh = (Mx.hypot((gtx - nx), (gty - ny)) * 0.98);
+                            heapPush(hk, hv, (ng + hh), ni);
+                        }
+                    }
+                }
+                k++;
+            }
+        }
+    }
+    if (not found) { return []; }
+    // reconstruct
+    rev = [];
+    c = goal;
+    while (c >= 0) {
+        cy = (c / w);
+        cx = (c - (cy * w));
+        rev.add((ox + (cx * pitch)));
+        rev.add((oy + (cy * pitch)));
+        c = came.get(c);
+    }
+    pts = [];
+    k = (rev.length() - 2);
+    while (k >= 0) {
+        pts.add(rev.get(k));
+        pts.add(rev.get((k + 1)));
+        k = (k - 2);
+    }
+    // exact endpoints (the last hop onto the target was validated during the search)
+    pts.set(0, sx);
+    pts.set(1, sy);
+    if (Geo.dist(pts.get((pts.length() - 2)), pts.get((pts.length() - 1)), tx, ty) > 0.0005) { pts.add(tx); pts.add(ty); }
+    return simplify(pts);
+}
+
+// Best legal path from S to T on one layer.
+fn path(oid: Int, layer: Int, net: Int, clr: Float, hw: Float, sx: Float, sy: Float, tx: Float, ty: Float) -> List {
+    if (Geo.dist(sx, sy, tx, ty) < 0.001) { return []; }
+    for c in candidates(sx, sy, tx, ty) {
+        pts = simplify(c);
+        if (polyFree(oid, layer, net, clr, hw, pts)) { return pts; }
+    }
+    margin = 6.0;
+    pitch = Math.max(0.1, (((hw * 2.0) + clr) / 2.0));
+    r = astar(oid, layer, net, clr, hw, sx, sy, tx, ty, margin, pitch);
+    if (r.length() > 0) { return r; }
+    r = astar(oid, layer, net, clr, hw, sx, sy, tx, ty, 20.0, (pitch * 1.5));
+    return r;
+}
+
+// Longest legal prefix of the straight 45-degree route (what the cursor 'bumps' into).
+fn clamp(oid: Int, layer: Int, net: Int, clr: Float, hw: Float, sx: Float, sy: Float, tx: Float, ty: Float) -> List {
+    cs = candidates(sx, sy, tx, ty);
+    c = cs.get(0);
+    pts = simplify(c);
+    out = [pts.get(0), pts.get(1)];
+    k = 0;
+    ok = true;
+    while ((k + 3) < pts.length()) {
+        ax = pts.get(k); ay = pts.get((k + 1)); bx = pts.get((k + 2)); by = pts.get((k + 3));
+        if (ok) {
+            if (free(oid, layer, net, clr, hw, ax, ay, bx, by)) { out.add(bx); out.add(by); } else {
+                // binary search along the blocked segment
+                lo = 0.0;
+                hi = 1.0;
+                it = 0;
+                while (it < 10) {
+                    mid = ((lo + hi) / 2.0);
+                    if (free(oid, layer, net, clr, hw, ax, ay, (ax + ((bx - ax) * mid)), (ay + ((by - ay) * mid)))) { lo = mid; } else { hi = mid; }
+                    it++;
+                }
+                if (lo > 0.0) { out.add((ax + ((bx - ax) * lo))); out.add((ay + ((by - ay) * lo))); }
+                ok = false;
+            }
+        }
+        k = (k + 2);
+    }
+    return out;
+}
+
+// ---- differential pair ------------------------------------------------------------------------------
+// Offset a polyline sideways by e (left of travel direction when e > 0), mitered at the corners.
+fn offsetPoly(pts: List, e: Float) -> List {
+    n = (pts.length() / 2);
+    out = [];
+    k = 0;
+    while (k < n) {
+        x = pts.get((2 * k));
+        y = pts.get(((2 * k) + 1));
+        n1x = 0.0; n1y = 0.0; n2x = 0.0; n2y = 0.0;
+        if (k > 0) {
+            dx = (x - pts.get((2 * (k - 1)))); dy = (y - pts.get(((2 * (k - 1)) + 1)));
+            l = Mx.hypot(dx, dy);
+            if (l > 0.0) { n1x = (0.0 - (dy / l)); n1y = (dx / l); }
+        }
+        if (k < (n - 1)) {
+            dx = (pts.get((2 * (k + 1))) - x); dy = (pts.get(((2 * (k + 1)) + 1)) - y);
+            l = Mx.hypot(dx, dy);
+            if (l > 0.0) { n2x = (0.0 - (dy / l)); n2y = (dx / l); }
+        }
+        if (k == 0) { n1x = n2x; n1y = n2y; }
+        if (k == (n - 1)) { n2x = n1x; n2y = n1y; }
+        dot = ((n1x * n2x) + (n1y * n2y));
+        den = (1.0 + dot);
+        if (den < 0.2) { den = 0.2; }
+        out.add((x + ((e * (n1x + n2x)) / den)));
+        out.add((y + ((e * (n1y + n2y)) / den)));
+        k++;
+    }
+    return out;
+}
+
+// Route a coupled pair. P/N start at their pad centers; the centerline starts at the midpoint.
+// Returns [pathP, pathN] (flat lists) or [] when no legal coupled route exists.
+fn pairPath(oid: Int, layer: Int, netP: Int, netN: Int, clr: Float, w: Float, gap: Float, pxs: Float, pys: Float, nxs: Float, nys: Float, tx: Float, ty: Float) -> List {
+    mx = ((pxs + nxs) / 2.0);
+    my = ((pys + nys) / 2.0);
+    e = (((Math.max(gap, (clr + 0.01))) + w) / 2.0);
+    envelope = (e + (w / 2.0));
+    Obs.ignore2(netN);
+    cl = path(oid, layer, netP, clr, envelope, mx, my, tx, ty);
+    Obs.ignore2(-1);
+    if (cl.length() < 4) { return []; }
+    left = offsetPoly(cl, e);
+    right = offsetPoly(cl, (0.0 - e));
+    // decide which side each net takes so the pad connectors do not cross
+    dxs = (cl.get(2) - cl.get(0));
+    dys = (cl.get(3) - cl.get(1));
+    // left normal of travel = (-dy, dx); project (P - N) on it
+    side = (((pxs - nxs) * (0.0 - dys)) + ((pys - nys) * dxs));
+    pp = left;
+    nn = right;
+    if (side < 0.0) { pp = right; nn = left; }
+    pOut = [pxs, pys];
+    for v in pp { pOut.add(v); }
+    nOut = [nxs, nys];
+    for v in nn { nOut.add(v); }
+    // verify the final copper: each trace against everything except its own net (the partner's pads count!)
+    okP = polyFree(oid, layer, netP, clr, (w / 2.0), pOut);
+    okN = polyFree(oid, layer, netN, clr, (w / 2.0), nOut);
+    if ((not okP) or (not okN)) { return []; }
+    return [pOut, nOut];
+}
+
+fn length(pts: List) -> Float {
+    s = 0.0;
+    k = 0;
+    while ((k + 3) < pts.length()) {
+        s = (s + Geo.dist(pts.get(k), pts.get((k + 1)), pts.get((k + 2)), pts.get((k + 3))));
+        k = (k + 2);
+    }
+    return s;
+}
+
+// ---- multi-layer search (layers + vias) -----------------------------------------------------------------------------------
+// Returns { segs: [[layer,x1,y1,x2,y2],...], vias: [[x,y],...] } or {} when blocked.
+// sMask/tMask: bit i set = the start/goal pad exists on copper layer i (through-hole pads: all layers).
+fn astar3(oid: Int, nl: Int, net: Int, clr: Float, hw: Float, viaR: Float, viaClr: Float, sx: Float, sy: Float, sMask: Int, tx: Float, ty: Float, tMask: Int, margin: Float, pitchIn: Float) -> Data {
+    pitch = pitchIn;
+    x0 = (Math.min(sx, tx) - margin);
+    y0 = (Math.min(sy, ty) - margin);
+    x1 = (Math.max(sx, tx) + margin);
+    y1 = (Math.max(sy, ty) + margin);
+    w = (Mx.toInt(((x1 - x0) / pitch)) + 2);
+    h = (Mx.toInt(((y1 - y0) / pitch)) + 2);
+    while (((w * h) * nl) > 300000) { pitch = (pitch * 1.25); w = (Mx.toInt(((x1 - x0) / pitch)) + 2); h = (Mx.toInt(((y1 - y0) / pitch)) + 2); }
+    ox = (sx - (Mx.toInt(((sx - x0) / pitch)) * pitch));
+    oy = (sy - (Mx.toInt(((sy - y0) / pitch)) * pitch));
+    gsx = Mx.toInt((((sx - ox) / pitch) + 0.5));
+    gsy = Mx.toInt((((sy - oy) / pitch) + 0.5));
+    gtx = Mx.toInt((((tx - ox) / pitch) + 0.5));
+    gty = Mx.toInt((((ty - oy) / pitch) + 0.5));
+    if ((gtx < 0) or ((gty < 0) or ((gtx >= w) or (gty >= h)))) { return {}; }
+    per = (w * h);
+    n = (per * nl);
+    g = [];
+    came = [];
+    i = 0;
+    while (i < n) { g.add(1000000000.0); came.add(-1); i++; }
+    hk = [];
+    hv = [];
+    ly = 0;
+    while (ly < nl) {
+        if (Mx.andi(Mx.shr(sMask, ly), 1) == 1) {
+            s = ((ly * per) + ((gsy * w) + gsx));
+            g.set(s, 0.0);
+            heapPush(hk, hv, 0.0, s);
+        }
+        ly++;
+    }
+    dxs = [1, -1, 0, 0, 1, 1, -1, -1];
+    dys = [0, 0, 1, -1, 1, -1, 1, -1];
+    goalCell = ((gty * w) + gtx);
+    found = -1;
+    expansions = 0;
+    viaCost = 8.0;
+    while ((hk.length() > 0) and ((found < 0) and (expansions < 90000))) {
+        cur = heapPop(hk, hv);
+        expansions++;
+        lyr = (cur / per);
+        cell = (cur - (lyr * per));
+        cy = (cell / w);
+        cx = (cell - (cy * w));
+        ccx = (ox + (cx * pitch));
+        ccy = (oy + (cy * pitch));
+        atGoal = false;
+        if (Mx.andi(Mx.shr(tMask, lyr), 1) == 1) {
+            if (Geo.dist(ccx, ccy, tx, ty) < (pitch * 1.6)) {
+                if ((cell == goalCell) or free(oid, lyr, net, clr, hw, ccx, ccy, tx, ty)) { atGoal = true; }
+            }
+        }
+        if (atGoal) { found = cur; } else {
+            gc = g.get(cur);
+            pc = came.get(cur);
+            k = 0;
+            while (k < 8) {
+                nx = (cx + dxs.get(k));
+                ny = (cy + dys.get(k));
+                if ((nx >= 0) and ((ny >= 0) and ((nx < w) and (ny < h)))) {
+                    ni = ((lyr * per) + ((ny * w) + nx));
+                    step = 1.0;
+                    if (k >= 4) { step = 1.41421356; }
+                    // prefer one routing direction per layer to reduce congestion
+                    if ((lyr % 2) == 0) { if (k >= 2) { if (k < 4) { step = (step * 1.15); } } } else { if (k < 2) { step = (step * 1.15); } }
+                    ng = (gc + step);
+                    if (pc >= 0) {
+                        pcell = (pc - ((pc / per) * per));
+                        py = (pcell / w);
+                        px = (pcell - (py * w));
+                        if (((cx - px) != dxs.get(k)) or ((cy - py) != dys.get(k))) { ng = (ng + 0.06); }
+                    }
+                    if (ng < g.get(ni)) {
+                        nxx = (ox + (nx * pitch));
+                        nyy = (oy + (ny * pitch));
+                        if (free(oid, lyr, net, clr, hw, ccx, ccy, nxx, nyy)) {
+                            g.set(ni, ng);
+                            came.set(ni, cur);
+                            hh = (Mx.hypot((gtx - nx), (gty - ny)) * 0.98);
+                            heapPush(hk, hv, (ng + hh), ni);
+                        }
+                    }
+                }
+                k++;
+            }
+            // via to the other layers
+            ol = 0;
+            while (ol < nl) {
+                if (ol != lyr) {
+                    ni = ((ol * per) + cell);
+                    ng = (gc + viaCost);
+                    if (ng < g.get(ni)) {
+                        if (free(oid, -1, net, viaClr, viaR, ccx, ccy, ccx, ccy)) {
+                            g.set(ni, ng);
+                            came.set(ni, cur);
+                            heapPush(hk, hv, (ng + (Mx.hypot((gtx - cx), (gty - cy)) * 0.98)), ni);
+                        }
+                    }
+                }
+                ol++;
+            }
+        }
+    }
+    if (found < 0) { return {}; }
+    // reconstruct node chain
+    chain = [];
+    c = found;
+    while (c >= 0) { chain.add(c); c = came.get(c); }
+    // walk from start to goal, emitting per-layer polylines
+    segs = [];
+    vias = [];
+    m = chain.length();
+    k = (m - 1);
+    curLayer = (chain.get(k) / per);
+    pts = [];
+    while (k >= 0) {
+        nd = chain.get(k);
+        lyr = (nd / per);
+        cell = (nd - (lyr * per));
+        cy = (cell / w);
+        cx = (cell - (cy * w));
+        px = (ox + (cx * pitch));
+        py = (oy + (cy * pitch));
+        if (lyr != curLayer) {
+            // layer change at this cell: close the previous polyline and drop a via
+            if (pts.length() >= 4) { segs.add([curLayer, simplify(pts)]); }
+            vias.add([px, py]);
+            pts = [px, py];
+            curLayer = lyr;
+        } else {
+            pts.add(px);
+            pts.add(py);
+        }
+        k = (k - 1);
+    }
+    if (pts.length() == 2) { if (Geo.dist(pts.get(0), pts.get(1), tx, ty) > 0.0005) { pts.add(tx); pts.add(ty); } }
+    if (pts.length() >= 4) { segs.add([curLayer, simplify(pts)]); }
+    // exact endpoints: start is grid-anchored; finish with a validated hop onto the real target
+    first = segs.get(0).get(1);
+    first.set(0, sx);
+    first.set(1, sy);
+    lastSeg = segs.get((segs.length() - 1)).get(1);
+    ln = lastSeg.length();
+    if (Geo.dist(lastSeg.get((ln - 2)), lastSeg.get((ln - 1)), tx, ty) > 0.0005) { lastSeg.add(tx); lastSeg.add(ty); }
+    return {"segs": segs, "vias": vias};
+}
+
+// ---- differential pair across layers -------------------------------------------------------------------------------------------------
+// Route the coupled centreline with the layer/via search (wide enough for both traces; the via keep-out is big enough for two
+// vias side by side), then split it into P and N: each layer's centreline is offset to both sides, and every layer change becomes
+// two vias. Returns { tracks: [{layer, p: [flat], n: [flat]}], vias: [[xp, yp, xn, yn]] } or {} when it cannot be coupled.
+fn pairPath3(oid: Int, nl: Int, netP: Int, netN: Int, clr: Float, w: Float, gap: Float, viaD: Float, mx: Float, my: Float, sMask: Int, tx: Float, ty: Float, margin: Float, pitch: Float, pxs: Float, pys: Float, nxs: Float, nys: Float) -> Data {
+    return pairPath3m(oid, nl, netP, netN, clr, w, gap, viaD, mx, my, sMask, tx, ty, sMask, margin, pitch, pxs, pys, nxs, nys);
+}
+
+// Same with a separate target-layer mask (interactive routing may end on any layer).
+fn pairPath3m(oid: Int, nl: Int, netP: Int, netN: Int, clr: Float, w: Float, gap: Float, viaD: Float, mx: Float, my: Float, sMask: Int, tx: Float, ty: Float, tMask: Int, margin: Float, pitch: Float, pxs: Float, pys: Float, nxs: Float, nys: Float) -> Data {
+    e = (((Math.max(gap, (clr + 0.01))) + w) / 2.0);
+    envelope = (e + (w / 2.0));
+    // vias are through-hole: each must clear the partner's trace on every layer, so they sit wider apart than the traces
+    // (lateral offset a), staggered along the travel direction when that is still not enough for via-to-via clearance
+    rr = (((viaD / 2.0) + clr) + (w / 2.0));
+    la = Math.max(e, ((rr - e) + 0.01));
+    need = ((viaD + clr) + 0.01);
+    lat = (2.0 * la);
+    stag = 0.0;
+    if (lat < need) { stag = (Math.sqrt(((need * need) - (lat * lat))) / 2.0); }
+    viaR = (Math.sqrt(((la * la) + (stag * stag))) + (viaD / 2.0));
+    Obs.ignore2(netN);
+    r = astar3(oid, nl, netP, clr, envelope, viaR, clr, mx, my, sMask, tx, ty, tMask, margin, pitch);
+    Obs.ignore2(-1);
+    if (empty(r.get("segs"))) { return {}; }
+    // group consecutive segments of one layer into polylines of the centreline
+    lines = [];
+    cur = [];
+    curLayer = -1;
+    for sg in r.get("segs") {
+        ly = sg.get(0);
+        pts = sg.get(1);
+        if ((ly != curLayer) and (cur.length() > 0)) { lines.add({"layer": curLayer, "pts": cur}); cur = []; }
+        curLayer = ly;
+        if (cur.length() == 0) { for v in pts { cur.add(v); } } else {
+            k = 2;
+            while (k < pts.length()) { cur.add(pts.get(k)); k++; }
+        }
+    }
+    if (cur.length() > 0) { lines.add({"layer": curLayer, "pts": cur}); }
+    out = [];
+    vias = [];
+    li = 0;
+    for ln in lines {
+        pts = simplify(ln.get("pts"));
+        left = offsetPoly(pts, e);
+        right = offsetPoly(pts, (0.0 - e));
+        out.add({"layer": ln.get("layer"), "left": left, "right": right, "cl": pts});
+        li++;
+    }
+    // vias at every layer change: left/right of the centreline point, along the incoming direction's normal
+    i = 0;
+    while (i < (lines.length() - 1)) {
+        a = lines.get(i).get("pts");
+        n = a.length();
+        vx = a.get((n - 2)); vy = a.get((n - 1));
+        dx = (vx - a.get((n - 4))); dy = (vy - a.get((n - 3)));
+        l = Mx.hypot(dx, dy);
+        if (l < 0.0001) { return {}; }
+        nx = (0.0 - (dy / l)); ny = (dx / l);
+        tx2 = (dx / l); ty2 = (dy / l);
+        // staggered along the direction of travel so the two vias keep their clearance although the traces are closer
+        vias.add([((vx + (nx * la)) + (tx2 * stag)), ((vy + (ny * la)) + (ty2 * stag)), ((vx - (nx * la)) - (tx2 * stag)), ((vy - (ny * la)) - (ty2 * stag)), vx, vy]);
+        i++;
+    }
+    return {"lines": out, "vias": vias, "e": e};
+}
+
+// Native multi-layer A* (Obs.astar). soft = true: rippable copper of other nets may be crossed at a cost and is reported in "blockers"
+// (net ids). hist = extra cost per net id (history of earlier rip-ups). Returns { segs: [[layer, flat xy]], vias: [[x,y]], blockers: [[net, tag]], exp } or {}.
+fn nat(oid: Int, nl: Int, net: Int, clr: Float, hw: Float, viaR: Float, viaClr: Float, sx: Float, sy: Float, sMask: Int, tx: Float, ty: Float, tMask: Int, margin: Float, pitch: Float, soft: Bool, pen: Float, hist: List, maxExp: Int) -> Data {
+    return decode(Obs.astar(oid, nl, net, clr, hw, viaR, viaClr, sx, sy, sMask, tx, ty, tMask, margin, pitch, soft, pen, hist, maxExp));
+}
+
+fn decode(r: List) -> Data {
+    if (r.get(0) != 1) { return {}; }
+    p = 2;
+    segs = [];
+    ns = r.get(1);
+    k = 0;
+    while (k < ns) {
+        ly = r.get(p);
+        np = r.get((p + 1));
+        pts = [];
+        j = 0;
+        while (j < (np * 2)) { pts.add(r.get((p + 2) + j)); j++; }
+        segs.add([ly, pts]);
+        p = ((p + 2) + (np * 2));
+        k++;
+    }
+    nv = r.get(p);
+    p++;
+    vias = [];
+    k = 0;
+    while (k < nv) { vias.add([r.get(p), r.get((p + 1))]); p = (p + 2); k++; }
+    nb = r.get(p);
+    p++;
+    blk = [];
+    k = 0;
+    while (k < nb) { blk.add([r.get(p), r.get((p + 1))]); p = (p + 2); k++; }
+    return {"segs": segs, "vias": vias, "blockers": blk, "exp": r.get(p)};
+}
+
+// negotiated congestion routing of many connections at once; one decoded result (or {}) per connection
+// detailed route inside a corridor: corr = flat (x, y, radius)* chain through the planned gates; hard obstacles only
+fn corridor(oid: Int, nl: Int, net: Int, clr: Float, hw: Float, viaR: Float, viaClr: Float, sx: Float, sy: Float, sMask: Int, tx: Float, ty: Float, tMask: Int, margin: Float, pitch: Float, corr: List, noVia: Bool, maxExp: Int) -> Data {
+    nv = 0;
+    if (noVia) { nv = 1; }
+    return decode(Obs.astarCorr(oid, nl, net, clr, hw, viaR, viaClr, sx, sy, sMask, tx, ty, tMask, margin, pitch, corr, nv, maxExp));
+}
+
+fn negRoutes(h: Int) -> List {
+    r = Obs.negRoutes(h);
+    out = [];
+    for x in r { out.add(decode(x)); }
+    return out;
+}
+
+fn negFinish(h: Int) -> List {
+    r = Obs.negFinish(h);
+    out = [];
+    k = 0;
+    while (k < (r.length() - 1)) { out.add(decode(r.get(k))); k++; }
+    return out;
+}
+
+fn negotiate(oid: Int, nl: Int, conns: List, hist: List, params: List) -> List {
+    r = Obs.negotiate(oid, nl, conns, hist, params);
+    out = [];
+    k = 0;
+    while (k < (r.length() - 1)) { out.add(decode(r.get(k))); k++; }
+    return out;
+}

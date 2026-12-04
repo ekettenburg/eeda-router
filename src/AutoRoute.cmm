@@ -1,0 +1,1539 @@
+class AutoRoute;
+use Doc;
+use Lib;
+use Geo;
+use Net;
+use Edit;
+use Zones;
+use Shove;
+use Sync;
+use Rats;
+use Route;
+use Drc;
+use Obs;
+use Colors;
+use Hm;
+use Mx;
+use Host;
+
+// Auto-router. It uses the same constraint data as the interactive router and the DRC:
+//   * track width  = net class width, raised to the IPC-2221 width for the net's pin current ratings
+//   * clearance    = net class clearance, vias use the class via size
+//   * differential pairs are routed as coupled traces (gap / width from the pair)
+//   * order: pairs -> high-current / wide nets -> matched groups -> everything else (short first)
+//   * matched-length groups and pair skew are tuned afterwards with meanders
+// Time-sliced: step(st, ms) so the UI keeps animating while it works.
+
+fn padMask(d: Data, pi: Int, num: String) -> Int {
+    p = d.get("parts").get(pi);
+    fp = Doc.libFp(d, p);
+    nl = d.get("layers");
+    all = (Mx.shl(1, nl) - 1);
+    for pad in fp.get("pads") {
+        if (pad.get("num") == num) {
+            if (pad.get("type") == "smd") {
+                if (p.get("bside") == "B") { return 2; }
+                return 1;
+            }
+            return all;
+        }
+    }
+    return 1;
+}
+
+fn pairOf(d: Data, name: String) -> Int {
+    i = 0;
+    for pr in d.get("pairs") {
+        if ((pr.get("p") == name) or (pr.get("n") == name)) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+fn groupOf(d: Data, name: String) -> Int {
+    i = 0;
+    for g in d.get("groups") {
+        for nm in g.get("nets") { if (nm == name) { return i; } }
+        i++;
+    }
+    return -1;
+}
+
+// is this pad a fine-pitch one (its narrow side is 0.35 mm or less): its connections have the fewest ways out, so they are routed first
+fn padFine(d: Data, pi: Int, num: String) -> Bool {
+    fp = Doc.libFp(d, d.get("parts").get(pi));
+    if (empty(fp.get("pads"))) { return false; }
+    for pad in fp.get("pads") {
+        if (pad.get("num") == num) { if (Math.min(pad.get("w"), pad.get("h")) <= 0.35) { return true; } }
+    }
+    return false;
+}
+
+fn priority(d: Data, tbl: Int, name: String, ni: Int) -> Int {
+    if (pairOf(d, name) >= 0) { return 0; }
+    amps = Net.netAmps(d, ni);
+    if ((amps > 0.0) or (Drc.lookup(tbl, "w", name) > (d.get("classes").get(0).get("width") + 0.001))) { return 1; }
+    if (groupOf(d, name) >= 0) { return 2; }
+    return 3;
+}
+
+fn orderSign(opts: Data) -> Float {
+    if (opts.get("order") == "long") { return -1.0; }
+    return 1.0;
+}
+
+// Pads of a net that has a pour (zone) only on layers the pad is not on get a via right beside them (plane fan-out); the fill then joins them.
+// is (x, y) inside a copper zone of this net (flat x,y outline, even-odd)?
+fn inNetZone(d: Data, nm: String, x: Float, y: Float) -> Bool {
+    for z in d.get("zones") {
+        if ((z.get("net") == nm) and (z.get("keepout") != true)) {
+            pts = z.get("pts");
+            n = (pts.length() / 2);
+            inside = false;
+            k = 0;
+            while (k < n) {
+                k2 = ((k + 1) % n);
+                ay = pts.get(((k * 2) + 1));
+                by = pts.get(((k2 * 2) + 1));
+                if ((ay > y) != (by > y)) {
+                    ax = pts.get((k * 2));
+                    bx = pts.get((k2 * 2));
+                    xx = (ax + (((y - ay) * (bx - ax)) / (by - ay)));
+                    if (x < xx) { inside = (not inside); }
+                }
+                k++;
+            }
+            if (inside) { return true; }
+        }
+    }
+    return false;
+}
+
+fn fanout(d: Data, oid: Int, tbl: Int) -> Int {
+    zs = d.get("zones");
+    if (empty(zs)) { return 0; }
+    nl = d.get("layers");
+    placed = 0;
+    pi = 0;
+    for p in d.get("parts") {
+        fp = Doc.libFp(d, p);
+        if ((not empty(fp.get("pads"))) and (p.get("placed") == true)) {
+            for pad in fp.get("pads") {
+                ni = Net.padNet(d, pi, pad.get("num"));
+                if ((ni >= 0) and (pad.get("type") != "np_thru_hole")) {
+                    nm = Net.netName(d, ni);
+                    pm = padMask(d, pi, pad.get("num"));
+                    have = false;
+                    need = false;
+                    for z in zs {
+                        if ((z.get("net") == nm) and (z.get("keepout") != true)) {
+                            zl = Colors.layerIndex(z.get("layer"));
+                            if ((zl >= 0) and (zl < nl)) {
+                                if (Mx.andi(Mx.shr(pm, zl), 1) == 1) { have = true; } else { need = true; }
+                            }
+                        }
+                    }
+                    if (need and (not have)) {
+                        q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                        // already has a via of its net next to it?
+                        near = false;
+                        lim = ((Math.max(pad.get("w"), pad.get("h")) / 2.0) + 1.2);
+                        for v in d.get("vias") { if (v.get("net") == nm) { if (Geo.dist(v.get("x"), v.get("y"), q.get(0), q.get(1)) < (Math.min(pad.get("w"), pad.get("h")) / 2.0)) { near = true; } } }
+                        for t9 in d.get("tracks") { if (t9.get("net") == nm) { if ((Geo.dist(t9.get("x1"), t9.get("y1"), q.get(0), q.get(1)) < 0.02) or (Geo.dist(t9.get("x2"), t9.get("y2"), q.get(0), q.get(1)) < 0.02)) { near = true; } } }
+                        if (not near) {
+                            w = Drc.widthFor(d, tbl, nm);
+                            w = Math.min(w, Math.max(0.15, Math.min(pad.get("w"), pad.get("h"))));
+                            clr = Drc.lookup(tbl, "c", nm);
+                            viaD = Drc.lookup(tbl, "v", nm);
+                            viaDr = Drc.lookup(tbl, "d", nm);
+                            pl = 0;
+                            if (pm == 2) { pl = 1; }
+                            r0 = (lim - 1.2);
+                            r0 = (r0 + ((viaD / 2.0) + (clr + 0.05)));
+                            done = false;
+                            ring = 0;
+                            while ((not done) and (ring < 4)) {
+                                r = (r0 + (ring * 0.35));
+                                k = 0;
+                                while ((not done) and (k < 16)) {
+                                    ang = (k * 22.5);
+                                    vx = (q.get(0) + (r * Geo.cosd(ang)));
+                                    vy = (q.get(1) + (r * Geo.sind(ang)));
+                                    ok = inNetZone(d, nm, vx, vy);
+                                    ly = 0;
+                                    while (ok and (ly < nl)) { if (not Obs.free(oid, ly, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) { ok = false; } ly++; }
+                                    if (ok) { ok = Obs.free(oid, pl, ni, q.get(0), q.get(1), vx, vy, (w / 2.0), clr, 0); }
+                                    if (ok) {
+                                        addTracks(d, oid, tbl, pl, [q.get(0), q.get(1), vx, vy], nm, ni, w, clr);
+                                        d.get("vias").add({"x": vx, "y": vy, "dia": viaD, "drill": viaDr, "net": nm});
+                                        Obs.addCircle(oid, 2, -1, ni, clr, vx, vy, (viaD / 2.0), 0);
+                                        Obs.build(oid, 3.0);
+                                        placed++;
+                                        done = true;
+                                    }
+                                    k++;
+                                }
+                                ring++;
+                            }
+                            if ((not done) and (nm == "+3.3V")) { Console.println(("fanout failed: " + (pi + ("." + (pad.get("num") + (" " + (Mx.fmt(q.get(0), 2) + ("," + Mx.fmt(q.get(1), 2))))))))); }
+                        }
+                    }
+                }
+            }
+        }
+        pi++;
+    }
+    return placed;
+}
+
+// Escape stubs for fine-pitch surface pads (QFP / QFN / fine SOIC): a trace cannot pass between such pads, so every signal pad gets a short
+// straight stub out of the pad's end (away from the part) before routing; the router then starts from the stub's end, in the open.
+fn escape(d: Data, oid: Int, tbl: Int) -> Int {
+    placed = 0;
+    pi = 0;
+    for p in d.get("parts") {
+        fp = Doc.libFp(d, p);
+        if ((not empty(fp.get("pads"))) and ((p.get("placed") == true) and (fp.get("pads").length() >= 8))) {
+            // pad centres of this part and their centroid
+            cs = [];
+            cx = 0.0;
+            cy = 0.0;
+            na = 0;
+            for pad in fp.get("pads") {
+                if (pad.get("type") == "smd") {
+                    q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                    cs.add([q.get(0), q.get(1)]);
+                    cx = (cx + q.get(0));
+                    cy = (cy + q.get(1));
+                    na++;
+                }
+            }
+            if (na >= 8) {
+                cx = (cx / na);
+                cy = (cy / na);
+                for pad in fp.get("pads") {
+                    ni = Net.padNet(d, pi, pad.get("num"));
+                    if ((ni >= 0) and (pad.get("type") == "smd")) {
+                        nm = Net.netName(d, ni);
+                        q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                        hw = (Math.min(pad.get("w"), pad.get("h")) / 2.0);
+                        hl = (Math.max(pad.get("w"), pad.get("h")) / 2.0);
+                        w = Drc.widthFor(d, tbl, nm);
+                        clr = Drc.lookup(tbl, "c", nm);
+                        w = Math.min(w, Math.max(0.1, (hw * 2.0)));
+                        // the nearest other pad of the part decides whether a trace fits between them
+                        pitch = 1000.0;
+                        for c2 in cs {
+                            dd = Geo.dist(c2.get(0), c2.get(1), q.get(0), q.get(1));
+                            if ((dd > 0.01) and (dd < pitch)) { pitch = dd; }
+                        }
+                        gap = (pitch - (2.0 * hw));
+                        have = false;
+                        for t9 in d.get("tracks") { if (t9.get("net") == nm) { if ((Geo.dist(t9.get("x1"), t9.get("y1"), q.get(0), q.get(1)) < hl) or (Geo.dist(t9.get("x2"), t9.get("y2"), q.get(0), q.get(1)) < hl)) { have = true; } } }
+                        if (((gap < (((2.0 * clr) + w) + 0.02)) and (not have)) and (hl >= (1.8 * hw))) {
+                            a = Geo.padWorldAngle(p, pad);
+                            ux = Geo.cosd(a);
+                            uy = (0.0 - Geo.sind(a));
+                            if (pad.get("w") < pad.get("h")) { ux = Geo.sind(a); uy = Geo.cosd(a); }
+                            if (((((q.get(0) - cx) * ux) + ((q.get(1) - cy) * uy))) < 0.0) { ux = (0.0 - ux); uy = (0.0 - uy); }
+                            pl = 0;
+                            if (p.get("bside") == "B") { pl = 1; }
+                            done = false;
+                            sl = [1.0, 0.7, 0.45];
+                            si = 0;
+                            while ((not done) and (si < 3)) {
+                                tx = (q.get(0) + (ux * (hl + sl.get(si))));
+                                ty = (q.get(1) + (uy * (hl + sl.get(si))));
+                                if (Obs.free(oid, pl, ni, q.get(0), q.get(1), tx, ty, (w / 2.0), clr, 0)) {
+                                    addTracks(d, oid, tbl, pl, [q.get(0), q.get(1), tx, ty], nm, ni, w, clr);
+                                    Obs.build(oid, 3.0);
+                                    placed++;
+                                    done = true;
+                                }
+                                si++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pi++;
+    }
+    return placed;
+}
+
+// Nets whose pads a trace of the class width cannot reach (a fine-pitch part, a pad with other copper close to its centre) are routed narrower, down to the board's
+// narrowest trace, like a designer would by hand (WeaveEngine router.reach). Returns how many nets were narrowed.
+fn narrowNets(d: Data, oid: Int, tbl: Int) -> Int {
+    d.set("narrowW", {});
+    d.set("narrowPads", []);
+    floor = d.get("rules").get("min_track");
+    if (floor <= 0.0) { return 0; }
+    map = {};
+    cnt = 0;
+    nl = d.get("layers");
+    pi = 0;
+    for p in d.get("parts") {
+        fp = Doc.libFp(d, p);
+        if ((not empty(fp.get("pads"))) and (p.get("placed") == true)) {
+            for pad in fp.get("pads") {
+                ni = Net.padNet(d, pi, pad.get("num"));
+                if ((ni >= 0) and (pad.get("type") != "np_thru_hole")) {
+                    nm = Net.netName(d, ni);
+                    w = Drc.widthFor(d, tbl, nm);
+                    if (w > (floor + 0.0001)) {
+                        pm = padMask(d, pi, pad.get("num"));
+                        q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                        clr = Drc.lookup(tbl, "c", nm);
+                        steps = [w, ((w + floor) / 2.0), floor];
+                        got = -1.0;
+                        si = 0;
+                        while ((got < 0.0) and (si < 3)) {
+                            ww = steps.get(si);
+                            ok = false;
+                            ly = 0;
+                            while (ly < nl) {
+                                if (Mx.andi(Mx.shr(pm, ly), 1) == 1) { if (Obs.free(oid, ly, ni, q.get(0), q.get(1), q.get(0), q.get(1), (ww / 2.0), clr, 0)) { ok = true; } }
+                                ly++;
+                            }
+                            if (ok) { got = ww; }
+                            si++;
+                        }
+                        if ((got >= 0.0) and (got < (w - 0.0001))) {
+                            hh9 = Geo.padHalf(p, pad);
+                            d.get("narrowPads").add([nm, q.get(0), q.get(1), Mx.hypot(hh9.get(0), hh9.get(1)), w]);
+                            old = map.get(nm);
+                            if (empty(old)) { map.set(nm, got); cnt++; } else { if (got < old) { map.set(nm, got); } }
+                        }
+                    }
+                }
+            }
+        }
+        pi++;
+    }
+    d.set("narrowW", map);
+    return cnt;
+}
+
+fn init(d: Data, u: Data, opts: Data) -> Data {
+    Sync.after(d);
+    tbl = Drc.classTable(d);
+    oid = u.get("obs");
+    Drc.buildObs(d, oid, tbl);
+    if ((empty(opts.get("only")) and (opts.get("nopour") != true)) and (Zones.ensurePours(d) > 0)) { Zones.fillAll(d); Sync.afterBoard(d); Drc.buildObs(d, oid, tbl); }
+    if (opts.get("nonarrow") != true) { Obs.build(oid, 3.0); nn = narrowNets(d, oid, tbl); }
+    if ((opts.get("nofanout") != true) and (opts.get("latePlane") != true)) { fo = fanout(d, oid, tbl);  if (fo > 0) { Sync.afterBoard(d); } }
+    if ((opts.get("nofanout") != true) and (opts.get("escape") == true)) { eo = escape(d, oid, tbl); if (eo > 0) { Sync.afterBoard(d); } }
+    // pours count as connections: nets already joined by a filled pour are not routed with tracks
+    if (d.get("fillRev") != d.get("rev")) { Zones.fillAll(d); }
+    rats = Rats.compute(d);
+    q = [];
+    only = opts.get("only");
+    for r in rats {
+        nm = Net.netName(d, r.get(4));
+        keep = true;
+        if ((not empty(only)) and (only != "")) { if (nm != only) { keep = false; } }
+        if (not empty(opts.get("nets"))) { if (not hasName(opts.get("nets"), nm)) { keep = false; } }
+        if (opts.get("latePlane") == true) { if (inAnyZone(d, nm)) { keep = false; } }
+        if (keep) {
+            pa = r.get(5);
+            pb = r.get(6);
+            len = Geo.dist(r.get(0), r.get(1), r.get(2), r.get(3));
+            pri = priority(d, tbl, nm, r.get(4));
+            if ((pri == 3) and (opts.get("fineFirst") == true)) { if (padFine(d, pa.get(0), pa.get(1)) or padFine(d, pb.get(0), pb.get(1))) { pri = 2; } }
+            q.add({"ni": r.get(4), "net": nm, "ax": r.get(0), "ay": r.get(1), "bx": r.get(2), "by": r.get(3), "am": padMask(d, pa.get(0), pa.get(1)), "bm": padMask(d, pb.get(0), pb.get(1)),
+                   "len": len, "pri": pri, "pa": pa, "pb": pb, "key": ((pri * 100000.0) + (orderSign(opts) * len)), "done": false, "amps": r.get(7)});
+        }
+    }
+    // one connection only (scope "conn"): the k-th open connection of the selected net(s), in ratsnest order
+    if (not empty(opts.get("conn"))) {
+        k1 = opts.get("conn");
+        if (k1 < q.length()) { q = [q.get(k1)]; } else { q = []; }
+    }
+    // order
+    n = q.length();
+    a = 0;
+    while (a < n) {
+        best = a;
+        b = (a + 1);
+        while (b < n) { if (q.get(b).get("key") < q.get(best).get("key")) { best = b; } b++; }
+        t = q.get(a); q.set(a, q.get(best)); q.set(best, t);
+        a++;
+    }
+    return {"q": q, "i": 0, "n": n, "routed": 0, "failed": [], "tbl": tbl, "oid": oid, "done": false, "vias": 0, "tAstar": 0.0, "snap0": {"t": copyList(d.get("tracks")), "v": copyList(d.get("vias"))}, "tracksBefore": d.get("tracks").length(), "log": [], "opts": opts};
+}
+
+fn addTracks(d: Data, oid: Int, tbl: Int, layer: Int, pts: List, net: String, ni: Int, w: Float, clr: Float) {
+    k = 0;
+    while ((k + 3) < pts.length()) {
+        if (Geo.dist(pts.get(k), pts.get((k + 1)), pts.get((k + 2)), pts.get((k + 3))) > 0.001) {
+            d.get("tracks").add({"x1": pts.get(k), "y1": pts.get((k + 1)), "x2": pts.get((k + 2)), "y2": pts.get((k + 3)), "w": w, "layer": Colors.layerName(layer), "net": net});
+            Obs.addSeg(oid, 0, layer, ni, clr, pts.get(k), pts.get((k + 1)), pts.get((k + 2)), pts.get((k + 3)), (w / 2.0), 0);
+        }
+        k = (k + 2);
+    }
+}
+
+fn natArgs(d: Data, st: Data, c: Data, soft: Bool, hist: List, margin: Float, pitchK: Float) -> Data {
+    tbl = st.get("tbl");
+    nm = c.get("net");
+    w = Drc.widthForConn(d, tbl, c);
+    clr = Drc.lookup(tbl, "c", nm);
+    viaD = Drc.lookup(tbl, "v", nm);
+    pitch = (Math.max(0.1, Math.min(0.4, ((w + clr) / 2.0))) * pitchK);
+    return Route.nat(st.get("oid"), d.get("layers"), c.get("ni"), clr, (w / 2.0), (viaD / 2.0), clr, c.get("ax"), c.get("ay"), c.get("am"), c.get("bx"), c.get("by"), c.get("bm"), margin, pitch, soft, 8.0, hist, 500000);
+}
+
+fn dbgWho(st: Data, q: List) -> String {
+    tg = q.get(1);
+    if ((tg >= 5000000000) and (tg < 6000000000)) {
+        ix = (tg - 5000000000);
+        for e in st.get("cLog") { if ((ix >= e.get(0)) and (ix < e.get(1))) { return J([e.get(2), " ", e.get(3)]); } }
+    }
+    return "?";
+}
+
+fn dbgTrack(d: Data, q: List) -> String {
+    tg = q.get(1);
+    if ((tg >= 5000000000) and (tg < 6000000000)) {
+        t = d.get("tracks").get((tg - 5000000000));
+        return Json.encode(t);
+    }
+    return "-";
+}
+
+fn commit(d: Data, st: Data, c: Data, r: Data) {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    nm = c.get("net");
+    ni = c.get("ni");
+    w = Drc.widthForConn(d, tbl, c);
+    clr = Drc.lookup(tbl, "c", nm);
+    viaD = Drc.lookup(tbl, "v", nm);
+    viaDr = Drc.lookup(tbl, "d", nm);
+    if ((st.get("opts").get("drcLog") == true) and (st.get("dbgN") < 20)) {
+        for v in r.get("vias") {
+            if (not Obs.free(oid, -1, ni, v.get(0), v.get(1), v.get(0), v.get(1), (viaD / 2.0), clr, -1)) { st.set("dbgN", (st.get("dbgN") + 1)); st.get("log").add(J(["VIA CONFLICT ", nm, " at ", Mx.fmt(v.get(0), 3), ",", Mx.fmt(v.get(1), 3), " phase ", st.get("phase"), " q ", Json.encode(Obs.query(oid, -1, ni, v.get(0), v.get(1), v.get(0), v.get(1), (viaD / 2.0), clr, -1)), " viaD ", viaD, " clr ", clr, " tr ", dbgTrack(d, Obs.query(oid, -1, ni, v.get(0), v.get(1), v.get(0), v.get(1), (viaD / 2.0), clr, -1)), " who ", dbgWho(st, Obs.query(oid, -1, ni, v.get(0), v.get(1), v.get(0), v.get(1), (viaD / 2.0), clr, -1)), " me ", st.get("who"), " resv ", Json.encode(Obs.violations(oid, -1, -9, v.get(0), v.get(1), v.get(0), v.get(1), 0.01, 0.0, -1))])); }
+        }
+        for sg in r.get("segs") {
+            sp = sg.get(1);
+            k = 0;
+            while ((k + 3) < sp.length()) {
+                if (not Obs.free(oid, sg.get(0), ni, sp.get(k), sp.get((k + 1)), sp.get((k + 2)), sp.get((k + 3)), (w / 2.0), clr, -1)) { st.set("dbgN", (st.get("dbgN") + 1)); st.get("log").add(J(["TRACK CONFLICT ", nm, " L", sg.get(0), " ", Mx.fmt(sp.get(k), 3), ",", Mx.fmt(sp.get((k + 1)), 3), "->", Mx.fmt(sp.get((k + 2)), 3), ",", Mx.fmt(sp.get((k + 3)), 3), " phase ", st.get("phase"), " q ", Json.encode(Obs.query(oid, sg.get(0), ni, sp.get(k), sp.get((k + 1)), sp.get((k + 2)), sp.get((k + 3)), (w / 2.0), clr, -1))])); }
+                k = (k + 2);
+            }
+        }
+    }
+    tcs = d.get("tracks").length();
+    for sg in r.get("segs") { addTracks(d, oid, tbl, sg.get(0), sg.get(1), nm, ni, w, clr); }
+    if (st.get("opts").get("drcLog") == true) { st.get("cLog").add([tcs, d.get("tracks").length(), nm, st.get("who")]); }
+    for v in r.get("vias") {
+        d.get("vias").add({"x": v.get(0), "y": v.get(1), "dia": viaD, "drill": viaDr, "net": nm});
+        Obs.addCircle(oid, 2, -1, ni, clr, v.get(0), v.get(1), (viaD / 2.0), 0);
+        st.set("vias", (st.get("vias") + 1));
+    }
+    Obs.build(oid, 3.0);
+}
+
+fn routeOne(d: Data, st: Data, c: Data) -> Bool {
+    t0 = Host.ticks();
+    r = natArgs(d, st, c, false, [], 4.0, 1.0);
+    if (empty(r.get("segs"))) { r = natArgs(d, st, c, false, [], 14.0, 1.4); }
+    if (empty(r.get("segs"))) { r = natArgs(d, st, c, false, [], 3.0, 0.55); }
+    st.set("tAstar", (st.get("tAstar") + (Host.ticks() - t0)));
+    if (empty(r.get("segs"))) { return false; }
+    commit(d, st, c, r);
+    return true;
+}
+
+// Coupled routing of a differential pair connection (P and N connections between the same two footprints).
+fn routePair(d: Data, st: Data, cp: Data, cn: Data) -> Bool {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    pr = d.get("pairs").get(pairOf(d, cp.get("net")));
+    nl = d.get("layers");
+    w = pr.get("width");
+    gap = pr.get("gap");
+    clr = Drc.lookup(tbl, "c", cp.get("net"));
+    mx = ((cp.get("bx") + cn.get("bx")) / 2.0);
+    my = ((cp.get("by") + cn.get("by")) / 2.0);
+    ly = 0;
+    while (ly < nl) {
+        okMask = true;
+        for mk in [cp.get("am"), cn.get("am"), cp.get("bm"), cn.get("bm")] {
+            if (Mx.andi(Mx.shr(mk, ly), 1) != 1) { okMask = false; }
+        }
+        res = [];
+        if (okMask) { res = Route.pairPath(oid, ly, cp.get("ni"), cn.get("ni"), clr, w, gap, cp.get("ax"), cp.get("ay"), cn.get("ax"), cn.get("ay"), mx, my); }
+        if (res.length() == 2) {
+            pp = res.get(0);
+            np = res.get(1);
+            // finish onto the real end pads, making sure the pair does not cross over at the end
+            pe = [pp.get((pp.length() - 2)), pp.get((pp.length() - 1))];
+            ne = [np.get((np.length() - 2)), np.get((np.length() - 1))];
+            d1 = (Geo.dist(pe.get(0), pe.get(1), cp.get("bx"), cp.get("by")) + Geo.dist(ne.get(0), ne.get(1), cn.get("bx"), cn.get("by")));
+            d2 = (Geo.dist(pe.get(0), pe.get(1), cn.get("bx"), cn.get("by")) + Geo.dist(ne.get(0), ne.get(1), cp.get("bx"), cp.get("by")));
+            if (d1 <= d2) {
+                pp.add(cp.get("bx")); pp.add(cp.get("by"));
+                np.add(cn.get("bx")); np.add(cn.get("by"));
+                okp = Route.polyFree(oid, ly, cp.get("ni"), clr, (w / 2.0), pp);
+                okn = Route.polyFree(oid, ly, cn.get("ni"), clr, (w / 2.0), np);
+                if (okp and okn) {
+                    addTracks(d, oid, tbl, ly, pp, cp.get("net"), cp.get("ni"), w, clr);
+                    addTracks(d, oid, tbl, ly, np, cn.get("net"), cn.get("ni"), w, clr);
+                    Obs.build(oid, 3.0);
+                    return true;
+                }
+            }
+        }
+        ly++;
+    }
+    return routePair3(d, st, cp, cn, pr, clr, mx, my);
+}
+
+// Coupled routing that changes layers: both traces follow one centreline and change layer together through paired vias.
+fn routePair3(d: Data, st: Data, cp: Data, cn: Data, pr: Data, clr: Float, mx: Float, my: Float) -> Bool {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    nl = d.get("layers");
+    w = pr.get("width");
+    gap = pr.get("gap");
+    viaD = Drc.lookup(tbl, "v", cp.get("net"));
+    viaDr = Drc.lookup(tbl, "d", cp.get("net"));
+    // start/end layers: the pads' common layers
+    sm = Mx.andi(cp.get("am"), cn.get("am"));
+    em = Mx.andi(cp.get("bm"), cn.get("bm"));
+    if ((sm == 0) or (em == 0)) { return false; }
+    sx = ((cp.get("ax") + cn.get("ax")) / 2.0);
+    sy = ((cp.get("ay") + cn.get("ay")) / 2.0);
+    pitch = Math.max(0.15, Math.min(0.4, ((w + clr) / 2.0)));
+    res = Route.pairPath3(oid, nl, cp.get("ni"), cn.get("ni"), clr, w, gap, viaD, sx, sy, sm, mx, my, 6.0, pitch, cp.get("ax"), cp.get("ay"), cn.get("ax"), cn.get("ay"));
+    if (empty(res.get("lines"))) { return false; }
+    lines = res.get("lines");
+    // which side takes P: the pad connectors must not cross (compare at the start of the first line)
+    first = lines.get(0).get("cl");
+    dxs = (first.get(2) - first.get(0));
+    dys = (first.get(3) - first.get(1));
+    side = (((cp.get("ax") - cn.get("ax")) * (0.0 - dys)) + ((cp.get("ay") - cn.get("ay")) * dxs));
+    pLeft = (side >= 0.0);
+    pTr = [];
+    nTr = [];
+    for ln in lines {
+        pp = ln.get("left");
+        nn = ln.get("right");
+        if (not pLeft) { pp = ln.get("right"); nn = ln.get("left"); }
+        pTr.add({"layer": ln.get("layer"), "pts": pp});
+        nTr.add({"layer": ln.get("layer"), "pts": nn});
+    }
+    vias = [];
+    for v in res.get("vias") {
+        if (pLeft) { vias.add([v.get(0), v.get(1), v.get(2), v.get(3)]); } else { vias.add([v.get(2), v.get(3), v.get(0), v.get(1)]); }
+    }
+    // connect: pads -> first line, line ends -> vias -> next line starts, last line -> end pads (crossing check at the end)
+    pPaths = [];
+    nPaths = [];
+    k = 0;
+    while (k < pTr.length()) {
+        pp = pTr.get(k).get("pts");
+        nn = nTr.get(k).get("pts");
+        pa = [];
+        na = [];
+        if (k == 0) { pa.add(cp.get("ax")); pa.add(cp.get("ay")); na.add(cn.get("ax")); na.add(cn.get("ay")); }
+        else { pa.add(vias.get((k - 1)).get(0)); pa.add(vias.get((k - 1)).get(1)); na.add(vias.get((k - 1)).get(2)); na.add(vias.get((k - 1)).get(3)); }
+        for v in pp { pa.add(v); }
+        for v in nn { na.add(v); }
+        if (k < (pTr.length() - 1)) { pa.add(vias.get(k).get(0)); pa.add(vias.get(k).get(1)); na.add(vias.get(k).get(2)); na.add(vias.get(k).get(3)); }
+        else {
+            pe = [pp.get((pp.length() - 2)), pp.get((pp.length() - 1))];
+            ne = [nn.get((nn.length() - 2)), nn.get((nn.length() - 1))];
+            d1 = (Geo.dist(pe.get(0), pe.get(1), cp.get("bx"), cp.get("by")) + Geo.dist(ne.get(0), ne.get(1), cn.get("bx"), cn.get("by")));
+            d2 = (Geo.dist(pe.get(0), pe.get(1), cn.get("bx"), cn.get("by")) + Geo.dist(ne.get(0), ne.get(1), cp.get("bx"), cp.get("by")));
+            if (d1 > d2) { return false; }
+            pa.add(cp.get("bx")); pa.add(cp.get("by")); na.add(cn.get("bx")); na.add(cn.get("by"));
+        }
+        pPaths.add(pa);
+        nPaths.add(na);
+        k++;
+    }
+    // verify all copper before committing anything
+    k = 0;
+    while (k < pPaths.length()) {
+        ly = pTr.get(k).get("layer");
+        if (not Route.polyFree(oid, ly, cp.get("ni"), clr, (w / 2.0), pPaths.get(k))) { return false; }
+        if (not Route.polyFree(oid, ly, cn.get("ni"), clr, (w / 2.0), nPaths.get(k))) { return false; }
+        k++;
+    }
+    for v in vias {
+        if (not Route.free(oid, -1, cp.get("ni"), clr, (viaD / 2.0), v.get(0), v.get(1), v.get(0), v.get(1))) { return false; }
+        if (not Route.free(oid, -1, cn.get("ni"), clr, (viaD / 2.0), v.get(2), v.get(3), v.get(2), v.get(3))) { return false; }
+        if (Geo.dist(v.get(0), v.get(1), v.get(2), v.get(3)) < ((viaD + clr) - 0.001)) { return false; }
+    }
+    k = 0;
+    while (k < pPaths.length()) {
+        ly = pTr.get(k).get("layer");
+        addTracks(d, oid, tbl, ly, pPaths.get(k), cp.get("net"), cp.get("ni"), w, clr);
+        addTracks(d, oid, tbl, ly, nPaths.get(k), cn.get("net"), cn.get("ni"), w, clr);
+        k++;
+    }
+    for v in vias {
+        d.get("vias").add({"x": v.get(0), "y": v.get(1), "dia": viaD, "drill": viaDr, "net": cp.get("net")});
+        Obs.addCircle(oid, 2, -1, cp.get("ni"), clr, v.get(0), v.get(1), (viaD / 2.0), 0);
+        d.get("vias").add({"x": v.get(2), "y": v.get(3), "dia": viaD, "drill": viaDr, "net": cn.get("net")});
+        Obs.addCircle(oid, 2, -1, cn.get("ni"), clr, v.get(2), v.get(3), (viaD / 2.0), 0);
+        st.set("vias", (st.get("vias") + 2));
+    }
+    Obs.build(oid, 3.0);
+    return true;
+}
+
+fn findPartner(q: List, c: Data, startAt: Int, pairName: String, d: Data) -> Int {
+    j = 0;
+    for o in q {
+        if ((j != startAt) and ((o.get("done") == false) and (pairOf(d, o.get("net")) >= 0))) {
+            if ((o.get("net") != c.get("net")) and (pairOf(d, o.get("net")) == pairOf(d, c.get("net")))) {
+                // same two footprints
+                if ((o.get("pa").get(0) == c.get("pa").get(0)) and (o.get("pb").get(0) == c.get("pb").get(0))) { return j; }
+                if ((o.get("pb").get(0) == c.get("pa").get(0)) and (o.get("pa").get(0) == c.get("pb").get(0))) { return j; }
+            }
+        }
+        j++;
+    }
+    return -1;
+}
+
+// Taper (WeaveEngine realize.taper): a net that was routed narrow to reach fine pads is drawn at its class width again wherever that keeps every clearance,
+// staying narrow only over the last stretch to the pads that needed it. Returns how many stretches were widened.
+fn taper(d: Data, st: Data) -> Int {
+    pads9 = d.get("narrowPads");
+    if (empty(pads9)) { return 0; }
+    if (pads9.length() == 0) { return 0; }
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    Drc.buildObs(d, oid, tbl);
+    Obs.build(oid, 3.0);
+    tracks = d.get("tracks");
+    n = tracks.length();
+    acc = [];
+    cnt = 0;
+    i = 0;
+    while (i < n) {
+        t = tracks.get(i);
+        wide = -1.0;
+        for p in pads9 { if (p.get(0) == t.get("net")) { wide = p.get(4); } }
+        if ((wide > 0.0) and (t.get("w") < (wide - 0.0001))) {
+            ax = t.get("x1");
+            ay = t.get("y1");
+            dx = (t.get("x2") - ax);
+            dy = (t.get("y2") - ay);
+            l2 = ((dx * dx) + (dy * dy));
+            len = Math.sqrt(l2);
+            if (len > 0.2) {
+                sa = 0.0;
+                sb = 1.0;
+                whole = false;
+                for p in pads9 {
+                    if (p.get(0) == t.get("net")) {
+                        rr = ((p.get(3) + wide) + 0.05);
+                        ex = (ax - p.get(1));
+                        ey = (ay - p.get(2));
+                        bq = (2.0 * ((dx * ex) + (dy * ey)));
+                        cq = (((ex * ex) + (ey * ey)) - (rr * rr));
+                        disc = ((bq * bq) - ((4.0 * l2) * cq));
+                        if (disc > 0.0) {
+                            sq = Math.sqrt(disc);
+                            s1 = (((0.0 - bq) - sq) / (2.0 * l2));
+                            s2 = (((0.0 - bq) + sq) / (2.0 * l2));
+                            if ((s2 > 0.0) and (s1 < 1.0)) {
+                                if ((s1 <= 0.0) and (s2 >= 1.0)) { whole = true; }
+                                else { if (s1 <= 0.0) { if (s2 > sa) { sa = s2; } } else { if (s2 >= 1.0) { if (s1 < sb) { sb = s1; } } else { whole = true; } } }
+                            }
+                        }
+                    }
+                }
+                if ((not whole) and (((sb - sa) * len) >= 0.1)) {
+                    wx1 = (ax + (sa * dx));
+                    wy1 = (ay + (sa * dy));
+                    wx2 = (ax + (sb * dx));
+                    wy2 = (ay + (sb * dy));
+                    nm = t.get("net");
+                    clr = Drc.lookup(tbl, "c", nm);
+                    ok = Obs.free(oid, Colors.layerIndex(t.get("layer")), Drc.netId(d, nm), wx1, wy1, wx2, wy2, (wide / 2.0), clr, Edit.mk(5, i));
+                    if (ok) {
+                        for a in acc {
+                            if ((a.get(0) == t.get("layer")) and (a.get(1) != nm)) {
+                                if (Geo.segSeg(wx1, wy1, wx2, wy2, a.get(2), a.get(3), a.get(4), a.get(5)) < ((((wide + a.get(6)) / 2.0) + clr) + 0.001)) { ok = false; }
+                            }
+                        }
+                    }
+                    if (ok) {
+                        ow = t.get("w");
+                        if (sa > 0.0) { tracks.add({"x1": ax, "y1": ay, "x2": wx1, "y2": wy1, "w": ow, "layer": t.get("layer"), "net": nm}); }
+                        if (sb < 1.0) { tracks.add({"x1": wx2, "y1": wy2, "x2": t.get("x2"), "y2": t.get("y2"), "w": ow, "layer": t.get("layer"), "net": nm}); }
+                        t.set("x1", wx1);
+                        t.set("y1", wy1);
+                        t.set("x2", wx2);
+                        t.set("y2", wy2);
+                        t.set("w", wide);
+                        acc.add([t.get("layer"), nm, wx1, wy1, wx2, wy2, wide]);
+                        cnt++;
+                    }
+                }
+            }
+        }
+        i++;
+    }
+    if (cnt > 0) { Sync.afterBoard(d); }
+    st.get("log").add(J(["taper: ", cnt, " stretches drawn at the class width again"]));
+    return cnt;
+}
+
+// A pad the pour fill no longer reaches (a trace closed it in): a short stub to a via beside it, which joins the pour of the other layer.
+fn stitchPad(d: Data, st: Data, pi: Int, num: String, ni: Int) -> Bool {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    nm = Net.netName(d, ni);
+    nl = d.get("layers");
+    p = d.get("parts").get(pi);
+    fp = Doc.libFp(d, p);
+    for pad in fp.get("pads") {
+        if (pad.get("num") == num) {
+            q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+            pm = padMask(d, pi, num);
+            pl = 0;
+            if (pm == 2) { pl = 1; }
+            w = Drc.widthFor(d, tbl, nm);
+            w = Math.min(w, Math.max(0.15, Math.min(pad.get("w"), pad.get("h"))));
+            clr = Drc.lookup(tbl, "c", nm);
+            viaD = Drc.lookup(tbl, "v", nm);
+            viaDr = Drc.lookup(tbl, "d", nm);
+            // (Weave plan/fanout.join) a via of this net already near the pad: a short stub to it
+            for sv in d.get("vias") {
+                if ((sv.get("net") == nm) and (Geo.dist(q.get(0), q.get(1), sv.get("x"), sv.get("y")) < 2.5)) {
+                    if (Obs.free(oid, pl, ni, q.get(0), q.get(1), sv.get("x"), sv.get("y"), (w / 2.0), clr, 0)) {
+                        addTracks(d, oid, tbl, pl, [q.get(0), q.get(1), sv.get("x"), sv.get("y")], nm, ni, w, clr);
+                        Obs.build(oid, 3.0);
+                        return true;
+                    }
+                }
+            }
+            r0 = 0.0;
+            ring = 0;
+            while (ring < 21) {
+                r = (r0 + (ring * 0.12));
+                k = 0;
+                while ((k < 36) and ((ring > 0) or (k == 0))) {
+                    ang = (k * 10.0);
+                    vx = (q.get(0) + (r * Geo.cosd(ang)));
+                    vy = (q.get(1) + (r * Geo.sind(ang)));
+                    ok = inNetZone(d, nm, vx, vy);
+                    ly = 0;
+                    while (ok and (ly < nl)) { if (not Obs.free(oid, ly, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) { ok = false; } ly++; }
+                    if (ok) { ok = Obs.free(oid, pl, ni, q.get(0), q.get(1), vx, vy, (w / 2.0), clr, 0); }
+                    if (ok) {
+                        addTracks(d, oid, tbl, pl, [q.get(0), q.get(1), vx, vy], nm, ni, w, clr);
+                        d.get("vias").add({"x": vx, "y": vy, "dia": viaD, "drill": viaDr, "net": nm});
+                        Obs.addCircle(oid, 2, -1, ni, clr, vx, vy, (viaD / 2.0), 0);
+                        Obs.build(oid, 3.0);
+                        return true;
+                    }
+                    k++;
+                }
+                ring++;
+            }
+        }
+    }
+    return false;
+}
+
+// (Weave router._drawn) a via whose traces all lie on one layer joins nothing a point of that layer does not: the traces meet there and no via is drawn,
+// unless it stands in a pad of its net or its net has a pour (it may join that). Returns how many were taken out.
+fn pruneVias(d: Data, fx: List) -> Int {
+    vias = d.get("vias");
+    tracks = d.get("tracks");
+    pads = Rats.padList(d);
+    byNet = {};
+    ti = 0;
+    for t in tracks {
+        l = byNet.get(t.get("net"));
+        if (empty(l)) { byNet.set(t.get("net"), [ti]); } else { l.add(ti); }
+        ti++;
+    }
+    keep = [];
+    gone = 0;
+    for v in vias {
+        nm = v.get("net");
+        stay = (inAnyZone(d, nm) or hasName(fx, ("" + nm)));
+        if (not stay) {
+            ly = {};
+            tl = byNet.get(nm);
+            if (not empty(tl)) {
+                for ti in tl {
+                    t = tracks.get(ti);
+                    if ((Geo.dist(t.get("x1"), t.get("y1"), v.get("x"), v.get("y")) < 0.02) or (Geo.dist(t.get("x2"), t.get("y2"), v.get("x"), v.get("y")) < 0.02)) { ly.set(t.get("layer"), true); }
+                }
+            }
+            if (ly.keys().length() >= 2) { stay = true; }
+            if (not stay) {
+                ni = -1;
+                k = 0;
+                for n9 in d.get("nets") { if (Net.netName(d, k) == nm) { ni = k; } k++; }
+                for pd in pads {
+                    if ((not stay) and (pd.get(7) == ni)) {
+                        if (Geo.ptPad(v.get("x"), v.get("y"), pd.get(2), pd.get(3), pd.get(9), pd.get(10), pd.get(8)) < ((v.get("dia") / 2.0) + 0.01)) { stay = true; }
+                    }
+                }
+            }
+        }
+        if (stay) { keep.add(v); } else { gone++; }
+    }
+    if (gone > 0) { d.set("vias", keep); }
+    return gone;
+}
+
+// the open connections a router phase works on: with latePlane, the pour nets' are left to the join that follows (stitchPad), as in WeaveEngine
+fn openRats(d: Data, st: Data) -> List {
+    rr = Rats.compute(d);
+    if (st.get("opts").get("latePlane") != true) { return rr; }
+    out = [];
+    for r in rr { if (not inAnyZone(d, Net.netName(d, r.get(4)))) { out.add(r); } }
+    return out;
+}
+
+fn inAnyZone(d: Data, nm: String) -> Bool {
+    for z in d.get("zones") { if ((z.get("net") == nm) and (z.get("keepout") != true)) { return true; } }
+    return false;
+}
+
+fn hasName(l: List, s: String) -> Bool {
+    for x in l { if (x == s) { return true; } }
+    return false;
+}
+
+fn step(d: Data, st: Data, ms: Float) -> Float {
+    if (st.get("done") == true) { return 1.0; }
+    t0 = Host.ticks();
+    q = st.get("q");
+    n = st.get("n");
+    while (((Host.ticks() - t0) < ms) and (st.get("i") < n)) {
+        i = st.get("i");
+        c = q.get(i);
+        st.set("i", (i + 1));
+        if (c.get("done") == false) {
+            c.set("done", true);
+            ok = false;
+            if (pairOf(d, c.get("net")) >= 0) {
+                j = findPartner(q, c, i, "", d);
+                if (j >= 0) {
+                    o = q.get(j);
+                    o.set("done", true);
+                    cp = c;
+                    cn = o;
+                    if (d.get("pairs").get(pairOf(d, c.get("net"))).get("p") != c.get("net")) { cp = o; cn = c; }
+                    // align endpoints: the partner's A end must be the same footprint as cp's A end
+                    if (cn.get("pa").get(0) != cp.get("pa").get(0)) {
+                        sw = {"ax": cn.get("bx"), "ay": cn.get("by"), "bx": cn.get("ax"), "by": cn.get("ay"), "am": cn.get("bm"), "bm": cn.get("am"), "pa": cn.get("pb"), "pb": cn.get("pa"), "ni": cn.get("ni"), "net": cn.get("net")};
+                        cn = sw;
+                    }
+                    ok = routePair(d, st, cp, cn);
+                    if (ok) { st.set("routed", (st.get("routed") + 2)); } else {
+                        // fall back to separate routing so the connection is at least made
+                        a = routeOne(d, st, cp);
+                        b = routeOne(d, st, cn);
+                        if (a) { st.set("routed", (st.get("routed") + 1)); } else { st.get("failed").add(cp.get("net")); }
+                        if (b) { st.set("routed", (st.get("routed") + 1)); } else { st.get("failed").add(cn.get("net")); }
+                        st.get("log").add(("pair " + (cp.get("net") + (" / " + (cn.get("net") + " could not be coupled; routed individually"))))) ;
+                    }
+                } else { ok = routeOne(d, st, c); if (ok) { st.set("routed", (st.get("routed") + 1)); } else { st.get("failed").add(c.get("net")); } }
+            } else {
+                ok = routeOne(d, st, c);
+                if (ok) { st.set("routed", (st.get("routed") + 1)); } else { st.get("failed").add(c.get("net")); }
+            }
+        }
+    }
+    if (st.get("i") >= n) {
+        ph = st.get("phase");
+        if (empty(ph)) {
+            if (not empty(st.get("failed"))) { negBegin(d, st); } else { st.set("phase", "rip"); }
+            return 0.95;
+        }
+        if (ph == "neg") {
+            if (negSlice(d, st, ms)) { negEnd(d, st); }
+            return 0.97;
+        }
+        if (ph == "rip") {
+            st.set("liveMsg", "rip-up and re-route");
+            // the pours are filled around the finished copper: a pad the fill no longer reaches is an open connection like any other
+            if (not empty(d.get("zones"))) {
+                Zones.fillAll(d);
+                Sync.afterBoard(d);
+                Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+                seen9 = {};
+                for r9 in Rats.compute(d) {
+                    nm9 = Net.netName(d, r9.get(4));
+                    // a pour net: join the isolated pads to the pour of the other layer with a stub and a via
+                    if (inAnyZone(d, nm9)) { s1 = stitchPad(d, st, r9.get(5).get(0), r9.get(5).get(1), r9.get(4)); s2 = stitchPad(d, st, r9.get(6).get(0), r9.get(6).get(1), r9.get(4)); st.get("log").add(J(["stitch ", nm9, " ", r9.get(5), " ", s1, " ", r9.get(6), " ", s2])); }
+                }
+                Zones.fillAll(d);
+                Sync.afterBoard(d);
+                Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+                for r9 in Rats.compute(d) { nm9 = Net.netName(d, r9.get(4)); if (not seen9.has(nm9)) { seen9.set(nm9, true); if (not ((st.get("opts").get("latePlane") == true) and inAnyZone(d, nm9))) { if (not hasName(st.get("failed"), nm9)) { st.get("failed").add(nm9); } } } }
+            }
+            if (not empty(st.get("failed"))) { ripup(d, st); }
+            // still open after the rip-up: the other negotiated result may do better with its own pour fill
+            n1 = Rats.compute(d).length();
+            if (((n1 > 0) and (not empty(st.get("negAlt")))) and (not empty(d.get("zones")))) {
+                s1 = snapshot(d);
+                restore(d, st.get("negAlt"));
+                Sync.afterBoard(d);
+                Zones.fillAll(d);
+                Sync.afterBoard(d);
+                Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+                n2 = Rats.compute(d).length();
+                st.get("log").add(J(["pours: ", n1, " open with the chosen result, ", n2, " with the alternative"]));
+                if (n2 >= n1) { restore(d, s1); Sync.afterBoard(d); Zones.fillAll(d); Sync.afterBoard(d); Drc.buildObs(d, st.get("oid"), st.get("tbl")); }
+            }
+            st.set("phase", "fin");
+            return 0.99;
+        }
+        pv = pruneVias(d, fixedOf(st));
+        if (pv > 0) { st.get("log").add(J(["pruned ", pv, " vias that joined nothing"])); st.set("vias", (st.get("vias") - pv)); }
+        if (st.get("opts").get("notaper") != true) { taper(d, st); }
+        st.set("done", true);
+        Sync.afterBoard(d);
+        return 1.0;
+    }
+    st.set("liveMsg", J(["routing ", st.get("i"), " of ", n]));
+    return (st.get("i") / Math.max(n, 1));
+}
+
+// ---- length tuning ----------------------------------------------------------------------------------------------------------
+fn netLength(d: Data, name: String) -> Float {
+    s = 0.0;
+    for t in d.get("tracks") {
+        if (t.get("net") == name) { s = (s + Geo.dist(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"))); }
+    }
+    return s;
+}
+
+// Replace the longest straight track of `name` by a meander that adds `extra` mm of copper (if it fits).
+fn meander(d: Data, st: Data, name: String, extra: Float) -> Float {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    tracks = Lib.L(d.get("tracks"));
+    bi = -1;
+    bl = 0.0;
+    i = 0;
+    for t in tracks {
+        if (t.get("net") == name) {
+            l = Geo.dist(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"));
+            if (l > bl) { bl = l; bi = i; }
+        }
+        i++;
+    }
+    if (bi < 0) { return 0.0; }
+    t = tracks.get(bi);
+    w = t.get("w");
+    clr = Drc.lookup(tbl, "c", name);
+    ni = Net.netIndex(d, name);
+    ly = Colors.layerIndex(t.get("layer"));
+    x1 = t.get("x1"); y1 = t.get("y1"); x2 = t.get("x2"); y2 = t.get("y2");
+    ux = ((x2 - x1) / bl);
+    uy = ((y2 - y1) / bl);
+    vx = (0.0 - uy);
+    vy = ux;
+    maxAmp = ((w * 4.0) + (clr * 2.0));
+    minAmp = ((w + clr) + 0.05);
+    pitch = ((w * 2.0) + (clr * 2.0));
+    maxBumps = Mx.toInt(((bl - (2.0 * pitch)) / (2.0 * pitch)));
+    need = Mx.toInt(((extra / (2.0 * maxAmp)) + 0.999));
+    bumps = Math.min(need, maxBumps);
+    if (bumps < 1) { return 0.0; }
+    amp = (extra / (2.0 * bumps));
+    if (amp < minAmp) { amp = minAmp; }
+    if (amp > maxAmp) { amp = maxAmp; }
+    // try both sides
+    side = 1.0;
+    tries = 0;
+    while (tries < 2) {
+        pts = [x1, y1];
+        k = 0;
+        start = ((bl - ((bumps * 2.0) * pitch)) / 2.0);
+        while (k < bumps) {
+            s0 = (start + ((k * 2.0) * pitch));
+            ax = (x1 + (ux * s0)); ay = (y1 + (uy * s0));
+            sgn2 = side;
+            if ((k % 2) == 1) { sgn2 = (0.0 - side); }
+            pts.add(ax); pts.add(ay);
+            pts.add((ax + ((vx * amp) * sgn2))); pts.add((ay + ((vy * amp) * sgn2)));
+            pts.add(((ax + (ux * pitch)) + ((vx * amp) * sgn2))); pts.add(((ay + (uy * pitch)) + ((vy * amp) * sgn2)));
+            pts.add((ax + (ux * pitch))); pts.add((ay + (uy * pitch)));
+            k++;
+        }
+        pts.add(x2); pts.add(y2);
+        // validate against everything except this very track (it is replaced)
+        ok = true;
+        kk = 0;
+        while ((kk + 3) < pts.length()) {
+            if (not Obs.free(oid, ly, ni, pts.get(kk), pts.get((kk + 1)), pts.get((kk + 2)), pts.get((kk + 3)), (w / 2.0), clr, 0)) { ok = false; }
+            kk = (kk + 2);
+        }
+        if (ok) {
+            tracks.remove(bi);
+            added = 0.0;
+            kk = 0;
+            while ((kk + 3) < pts.length()) {
+                if (Geo.dist(pts.get(kk), pts.get((kk + 1)), pts.get((kk + 2)), pts.get((kk + 3))) > 0.001) {
+                    tracks.add({"x1": pts.get(kk), "y1": pts.get((kk + 1)), "x2": pts.get((kk + 2)), "y2": pts.get((kk + 3)), "w": w, "layer": t.get("layer"), "net": name});
+                }
+                kk = (kk + 2);
+            }
+            return (Route.length(pts) - bl);
+        }
+        side = (0.0 - side);
+        tries++;
+    }
+    return 0.0;
+}
+
+// Tune matched groups and diff-pair skew. Returns a report list of strings.
+fn tune(d: Data, st: Data) -> List {
+    out = [];
+    Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+    groups = [];
+    for g in d.get("groups") { groups.add({"name": g.get("name"), "nets": g.get("nets"), "tol": g.get("tol")}); }
+    for pr in d.get("pairs") { groups.add({"name": pr.get("name"), "nets": [pr.get("p"), pr.get("n")], "tol": pr.get("maxskew")}); }
+    for g in groups {
+        nets = g.get("nets");
+        mx = 0.0;
+        for nm in nets { mx = Math.max(mx, netLength(d, nm)); }
+        for nm in nets {
+            l = netLength(d, nm);
+            guard = 0;
+            while (((mx - l) > g.get("tol")) and (guard < 6)) {
+                add = meander(d, st, nm, (mx - l));
+                if (add <= 0.0) { guard = 99; } else {
+                    Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+                    l = netLength(d, nm);
+                    guard++;
+                }
+            }
+            out.add((g.get("name") + (": " + (nm + (" = " + (Mx.fmt(netLength(d, nm), 2) + " mm"))))));
+        }
+    }
+    Sync.afterBoard(d);
+    return out;
+}
+
+// Remove the copper of one net (tracks and vias) so it can be routed again.
+fn ripNet(d: Data, name: String) {
+    keep = [];
+    for t in d.get("tracks") { if (t.get("net") != name) { keep.add(t); } }
+    d.set("tracks", keep);
+    kv = [];
+    for v in d.get("vias") { if (v.get("net") != name) { kv.add(v); } }
+    d.set("vias", kv);
+}
+
+fn ripAll(d: Data) {
+    d.set("tracks", []);
+    d.set("vias", []);
+}
+
+
+// ---- rip-up and reroute ---------------------------------------------------------------------------------------------------
+// a connection of a net that has a pour only exists to join a pad the pour does not reach: a thin trace will do (0 = not a pour net)
+fn pourW(d: Data, nm: String) -> Float {
+    if (inAnyZone(d, nm)) { return Math.max(d.get("rules").get("min_track"), 0.25); }
+    return 0.0;
+}
+
+fn mkConn(d: Data, tbl: Int, r: List) -> Data {
+    pa = r.get(5);
+    pb = r.get(6);
+    nm = Net.netName(d, r.get(4));
+    return {"ni": r.get(4), "net": nm, "ax": r.get(0), "ay": r.get(1), "bx": r.get(2), "by": r.get(3), "am": padMask(d, pa.get(0), pa.get(1)), "bm": padMask(d, pb.get(0), pb.get(1)),
+            "len": Geo.dist(r.get(0), r.get(1), r.get(2), r.get(3)), "pri": 3, "pa": pa, "pb": pb, "key": 0.0, "done": true, "amps": r.get(7), "w0": pourW(d, nm)};
+}
+
+// nets (other than `name`) whose copper lies near the straight line of connection c, nearest first (at most `lim`)
+fn blockers(d: Data, c: Data, lim: Int) -> List {
+    score = {};
+    for t in d.get("tracks") {
+        if (t.get("net") != c.get("net")) {
+            dd = Geo.segSeg(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"), c.get("ax"), c.get("ay"), c.get("bx"), c.get("by"));
+            if (dd < 2.5) {
+                o = score.get(t.get("net"));
+                if (empty(o)) { o = 0.0; }
+                score.set(t.get("net"), (o + (3.0 - dd)));
+            }
+        }
+    }
+    for v in d.get("vias") {
+        if (v.get("net") != c.get("net")) {
+            dd = Geo.ptSeg(v.get("x"), v.get("y"), c.get("ax"), c.get("ay"), c.get("bx"), c.get("by"));
+            if (dd < 2.5) {
+                o = score.get(v.get("net"));
+                if (empty(o)) { o = 0.0; }
+                score.set(v.get("net"), (o + (3.0 - dd)));
+            }
+        }
+    }
+    names = score.keys();
+    out = [];
+    k = 0;
+    while ((k < lim) and (names.length() > 0)) {
+        bi = 0;
+        j = 1;
+        while (j < names.length()) { if (score.get(names.get(j)) > score.get(names.get(bi))) { bi = j; } j++; }
+        out.add(names.get(bi));
+        names.remove(bi);
+        k++;
+    }
+    return out;
+}
+
+fn copyList(l: List) -> List {
+    out = [];
+    for x in l { out.add(x); }
+    return out;
+}
+
+fn openOf(d: Data, name: String) -> List {
+    out = [];
+    for r in Rats.compute(d) { if (Net.netName(d, r.get(4)) == name) { out.add(r); } }
+    return out;
+}
+
+// Negotiated rip-up and reroute. Every connection still open is searched "softly": rippable copper of other nets may be crossed at a cost
+// and the search reports which nets it crossed. Those nets are removed, the open connection is routed, and the removed nets' connections
+// go back in the queue. Nets that were ripped before cost more to cross again (history), so the process settles instead of cycling.
+// The best state seen (fewest open connections) is kept.
+fn snapshot(d: Data) -> Data { return {"t": copyList(d.get("tracks")), "v": copyList(d.get("vias"))}; }
+fn restore(d: Data, s: Data) { d.set("tracks", copyList(s.get("t"))); d.set("vias", copyList(s.get("v"))); }
+
+fn sameConn(a: List, c: Data) -> Bool {
+    if (a.get(5).get(0) != c.get("pa").get(0)) { return false; }
+    if (a.get(5).get(1) != c.get("pa").get(1)) { return false; }
+    if (a.get(6).get(0) != c.get("pb").get(0)) { return false; }
+    return (a.get(6).get(1) == c.get("pb").get(1));
+}
+
+// Remove the traces / vias that the tags point to (tracks: the whole trace up to the next pad, via or junction; vias: the via and the traces
+// ending on it), then prune stubs that end in the air.
+fn ripCopper(d: Data, tags: List, fx: List) {
+    dead = {};
+    for tg in tags {
+        k = Edit.kind(tg);
+        i = Edit.idx(tg);
+        if (k == 5) { for ci in Shove.chain(d, i).get("idx") { dead.set("t" + ci, true); } }
+        if (k == 6) {
+            v = d.get("vias").get(i);
+            dead.set("v" + i, true);
+            ti = 0;
+            for t in d.get("tracks") {
+                if (Geo.dist(t.get("x1"), t.get("y1"), v.get("x"), v.get("y")) < 0.01) { for ci in Shove.chain(d, ti).get("idx") { dead.set("t" + ci, true); } }
+                if (Geo.dist(t.get("x2"), t.get("y2"), v.get("x"), v.get("y")) < 0.01) { for ci in Shove.chain(d, ti).get("idx") { dead.set("t" + ci, true); } }
+                ti++;
+            }
+        }
+    }
+    kt = [];
+    ti = 0;
+    for t in d.get("tracks") { if (not dead.has("t" + ti)) { kt.add(t); } ti++; }
+    kv = [];
+    vi = 0;
+    for v in d.get("vias") { if (not dead.has("v" + vi)) { kv.add(v); } vi++; }
+    d.set("tracks", kt);
+    d.set("vias", kv);
+    prune(d, fx);
+}
+
+// stubs: a track end that touches no pad, via, other track end (same layer) is dangling; remove such tracks until none is left
+fn touches(d: Data, x: Float, y: Float, layer: String, self: Int) -> Bool {
+    if (Shove.anchoredAt(d, x, y)) { return true; }
+    ti = 0;
+    for t in d.get("tracks") {
+        if ((ti != self) and (t.get("layer") == layer)) {
+            if (Geo.dist(t.get("x1"), t.get("y1"), x, y) < 0.01) { return true; }
+            if (Geo.dist(t.get("x2"), t.get("y2"), x, y) < 0.01) { return true; }
+        }
+        ti++;
+    }
+    return false;
+}
+
+fn prune(d: Data, fx: List) {
+    again = true;
+    guard = 0;
+    while (again and (guard < 50)) {
+        again = false;
+        guard++;
+        keep = [];
+        ti = 0;
+        for t in d.get("tracks") {
+            ok = (hasName(fx, ("" + t.get("net"))) or (touches(d, t.get("x1"), t.get("y1"), t.get("layer"), ti) and touches(d, t.get("x2"), t.get("y2"), t.get("layer"), ti)));
+            if (ok) { keep.add(t); } else { again = true; }
+            ti++;
+        }
+        if (again) { d.set("tracks", keep); }
+    }
+    // vias with no copper on them
+    kv = [];
+    for v in d.get("vias") {
+        used = false;
+        for t in d.get("tracks") {
+            if (Geo.dist(t.get("x1"), t.get("y1"), v.get("x"), v.get("y")) < 0.01) { used = true; }
+            if (Geo.dist(t.get("x2"), t.get("y2"), v.get("x"), v.get("y")) < 0.01) { used = true; }
+        }
+        if (used or (Shove.anchoredPad(d, v.get("x"), v.get("y")) or hasName(fx, ("" + v.get("net"))))) { kv.add(v); }
+    }
+    d.set("vias", kv);
+}
+
+// copper that was on the board before the run (hand routing) belongs to fixed nets: the rip-up leaves it alone
+fn isFixed(st: Data, d: Data, ni: Int) -> Bool {
+    fx = st.get("opts").get("fixedNames");
+    if (empty(fx)) { return false; }
+    return hasName(fx, ("" + Net.netName(d, ni)));
+}
+
+fn fixedOf(st: Data) -> List {
+    fx = st.get("opts").get("fixedNames");
+    if (empty(fx)) { return []; }
+    return fx;
+}
+
+fn fixedNames(d: Data, opts: Data) -> List {
+    out = [];
+    if (opts.get("ripFixed") == true) { return out; }
+    for t in d.get("tracks") { nm = ("" + t.get("net")); if (not hasName(out, nm)) { out.add(nm); } }
+    for v in d.get("vias") { nm = ("" + v.get("net")); if (not hasName(out, nm)) { out.add(nm); } }
+    return out;
+}
+
+fn ripup(d: Data, st: Data) {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    Sync.afterBoard(d);
+    nn = d.get("nets").length();
+    hist = [];
+    k = 0;
+    while (k < nn) { hist.add(0.0); k++; }
+    queue = [];
+    for r in openRats(d, st) { queue.add(mkConn(d, tbl, r)); }
+    cur = queue.length();
+    best = snapshot(d);
+    bestOpen = cur;
+    tries = {};
+    iter = 0;
+    accepted = 0;
+    t0 = Host.ticks();
+    while ((queue.length() > 0) and ((iter < 400) and ((Host.ticks() - t0) < 20000.0))) {
+        c = queue.get(0);
+        queue.remove(0);
+        iter++;
+        key = connKey(c);
+        tc = tries.get(key);
+        if (empty(tc)) { tc = 0; }
+        tries.set(key, (tc + 1));
+        Drc.buildObs(d, oid, tbl);
+        r = natArgs(d, st, c, true, hist, 14.0, 1.0);
+        if (empty(r.get("segs"))) { r = natArgs(d, st, c, true, hist, 30.0, 1.3); }
+        if (st.get("opts").get("drcLog") == true) { st.get("log").add(J(["ripup try ", c.get("net"), " ", c.get("ax"), ",", c.get("ay"), " -> ", c.get("bx"), ",", c.get("by"), " w ", Drc.widthForConn(d, tbl, c), " segs ", r.get("segs").length(), " blockers ", r.get("blockers").length()])); }
+        if (not empty(r.get("segs"))) {
+            snap = snapshot(d);
+            ripTags = [];
+            for b in r.get("blockers") {
+                if ((b.get(0) != c.get("ni")) and (not isFixed(st, d, b.get(0)))) { ripTags.add(b.get(1)); }
+            }
+            ripCopper(d, ripTags, fixedOf(st));
+            Sync.afterBoard(d);
+            Drc.buildObs(d, oid, tbl);
+            ok = routeOne(d, st, c);
+            Sync.afterBoard(d);
+            rem = openRats(d, st);
+            no = rem.length();
+            if (st.get("opts").get("drcLog") == true) { st.get("log").add(J(["ripup routed ", ok, " open ", no, " (was ", cur, ")"])); }
+            if (ok and (no <= cur)) {
+                accepted++;
+                cur = no;
+                queue = [];
+                for r3 in rem { queue.add(mkConn(d, tbl, r3)); }
+                if (no < bestOpen) { bestOpen = no; best = snapshot(d); }
+            } else {
+                // worse: undo, make the nets in the way costlier to cross next time, and retry this connection later
+                for b in r.get("blockers") { hist.set(b.get(0), (hist.get(b.get(0)) + 3.0)); }
+                restore(d, snap);
+                Sync.afterBoard(d);
+                if (tc < 6) { queue.add(c); }
+            }
+        }
+    }
+    restore(d, best);
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    st.get("log").add(J(["rip-up: ", iter, " step(s), ", accepted, " accepted, ", bestOpen, " open"]));
+    st.set("failed", []);
+    seen = {};
+    for r in openRats(d, st) { nm = Net.netName(d, r.get(4)); if (not seen.has(nm)) { seen.set(nm, true); st.get("failed").add(nm); } }
+}
+
+// ---- negotiated congestion (native PathFinder) --------------------------------------------------------------------------------------------
+// Resumable: negBegin builds the job, negSlice runs a time slice and shows the routes found so far (live), negEnd commits.
+fn negBegin(d: Data, st: Data) {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    Sync.afterBoard(d);
+    st.set("negKeep", snapshot(d));
+    st.set("negKeepOpen", openRats(d, st).length());
+    st.set("negKeepLen", trackLen(d));
+    st.set("negKeepVias", d.get("vias").length());
+    // incremental: negotiate only what is still open, around the copper already laid (topological engine); otherwise everything again from the bare board
+    if (st.get("negInc") != true) { restore(d, st.get("snap0")); }
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    q = [];
+    conns = [];
+    for r in openRats(d, st) {
+        c = mkConn(d, tbl, r);
+        q.add(c);
+        nm = c.get("net");
+        w = Drc.widthFor(d, tbl, nm);
+        clr = Drc.lookup(tbl, "c", nm);
+        viaD = Drc.lookup(tbl, "v", nm);
+        pitch = Math.max(0.1, Math.min(0.4, ((w + clr) / 2.0)));
+        for x in [c.get("ni"), clr, (w / 2.0), (viaD / 2.0), clr, c.get("ax"), c.get("ay"), c.get("am"), c.get("bx"), c.get("by"), c.get("bm"), 16.0, pitch] { conns.add(x); }
+    }
+    hist = [];
+    k = 0;
+    while (k < d.get("nets").length()) { hist.add(0.0); k++; }
+    ni9 = 150;
+    nt9 = 6000;
+    if (not empty(st.get("opts").get("negMs"))) { nt9 = st.get("opts").get("negMs"); }
+    if (not empty(st.get("opts").get("negIters"))) { ni9 = st.get("opts").get("negIters"); }
+    st.set("negQ", q);
+    st.set("negBase", snapshot(d));
+    st.set("negT0", Host.ticks());
+    st.set("negShown", 0.0);
+    st.set("negJob", Obs.negCreate(oid, d.get("layers"), conns, hist, [6.0, 2.0, ni9, nt9, 0.25, 500000]));
+    st.set("phase", "neg");
+}
+
+// true when the job is finished
+fn negSlice(d: Data, st: Data, ms: Float) -> Bool {
+    r = Obs.negStep(st.get("negJob"), ms);
+    st.set("liveMsg", J(["negotiating: iteration ", r.get(1), ", ", r.get(2), " conflicts, ", r.get(3), " of ", st.get("negQ").length(), " connections placed"]));
+    now = Host.ticks();
+    if (((now - st.get("negShown")) > 150.0) or (r.get(0) == 1)) {
+        st.set("negShown", now);
+        restore(d, st.get("negBase"));
+        routes = Route.negRoutes(st.get("negJob"));
+        i = 0;
+        for c in st.get("negQ") {
+            if (not empty(routes.get(i).get("segs"))) { showRoute(d, st, c, routes.get(i)); }
+            i++;
+        }
+        Doc.touch(d);
+    }
+    return (r.get(0) == 1);
+}
+
+// a provisional route: tracks and vias in the design only, not in the obstacle store
+fn showRoute(d: Data, st: Data, c: Data, r: Data) {
+    tbl = st.get("tbl");
+    nm = c.get("net");
+    w = Drc.widthFor(d, tbl, nm);
+    viaD = Drc.lookup(tbl, "v", nm);
+    viaDr = Drc.lookup(tbl, "d", nm);
+    for sg in r.get("segs") {
+        pts = sg.get(1);
+        k = 0;
+        while ((k + 3) < pts.length()) {
+            d.get("tracks").add({"x1": pts.get(k), "y1": pts.get((k + 1)), "x2": pts.get((k + 2)), "y2": pts.get((k + 3)), "w": w, "layer": Colors.layerName(sg.get(0)), "net": nm});
+            k = (k + 2);
+        }
+    }
+    for v in r.get("vias") { d.get("vias").add({"x": v.get(0), "y": v.get(1), "dia": viaD, "drill": viaDr, "net": nm}); }
+}
+
+// debug aid: DRC messages that involve a track or via, logged when opts.drcLog is set
+fn drcLog(d: Data, st: Data, tag: String) {
+    if (st.get("opts").get("drcLog") != true) { return 0; }
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    Drc.buildObs(d, oid, tbl);
+    em = Drc.check(d, oid, tbl);
+    n = 0;
+    for e in em {
+        mm = ("" + e.get("msg"));
+        if ((mm.indexOf("track") >= 0) or (mm.indexOf("via") >= 0)) { n++; }
+    }
+    st.get("log").add(J(["drc(track/via) ", tag, ": ", n, " (tracks ", d.get("tracks").length(), " vias ", d.get("vias").length(), ")"]));
+}
+
+fn negEnd(d: Data, st: Data) {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    h = st.get("negJob");
+    res = Route.negFinish(h);
+    Obs.negFree(h);
+    restore(d, st.get("negBase"));
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    i = 0;
+    for c in st.get("negQ") {
+        if (not empty(res.get(i).get("segs"))) { commit(d, st, c, res.get(i)); }
+        i++;
+    }
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    drcLog(d, st, "negotiated routes committed");
+    // whatever the negotiation dropped is routed the ordinary way
+    for r in openRats(d, st) { cc = mkConn(d, tbl, r); okk = routeOne(d, st, cc); st.get("log").add(J(["  leftover ", cc.get("net"), " ", cc.get("pa"), "->", cc.get("pb"), " ", cc.get("ax"), ",", cc.get("ay"), " hard ", okk])); }
+    Sync.afterBoard(d);
+    no = openRats(d, st).length();
+    len = trackLen(d);
+    keepOpen = st.get("negKeepOpen");
+    keepLen = st.get("negKeepLen");
+    st.get("log").add(J(["negotiate: ", no, " open, length ", len, " (was ", keepOpen, " open, ", keepLen, "), ms ", (Host.ticks() - st.get("negT0"))]));
+    // the better of the two (fewer open, then fewer vias, then shorter); the other is kept as an alternative in case the pours change the verdict
+    nv9 = d.get("vias").length();
+    kv9 = st.get("negKeepVias");
+    better = (no < keepOpen);
+    if (no == keepOpen) { better = ((nv9 < kv9) or ((nv9 == kv9) and (len <= keepLen))); }
+    if (better) { st.set("negAlt", st.get("negKeep")); } else { st.set("negAlt", snapshot(d)); restore(d, st.get("negKeep")); Sync.afterBoard(d); }
+    Drc.buildObs(d, oid, tbl);
+    drcLog(d, st, "after negotiate");
+    st.set("failed", []);
+    seen = {};
+    for r in openRats(d, st) { nm = Net.netName(d, r.get(4)); if (not seen.has(nm)) { seen.set(nm, true); st.get("failed").add(nm); } }
+    st.set("phase", "rip");
+    if (st.get("negInc") == true) {
+        // the incremental pass is done: if connections are still open, negotiate everything from scratch and keep the better result
+        st.set("negInc", false);
+        if ((not empty(st.get("failed"))) or (not empty(d.get("zones")))) { negBegin(d, st); }
+    }
+}
+
+fn negotiate(d: Data, st: Data) {
+    negBegin(d, st);
+    while (not negSlice(d, st, 400.0)) { }
+    negEnd(d, st);
+}
+
+// ---- restarts: route everything again with the connections that failed going first ----------------------------------------------------------
+fn connKey(c: Data) -> String { return (c.get("net") + ("|" + (c.get("pa").get(0) + ("." + (c.get("pa").get(1) + ("|" + (c.get("pb").get(0) + ("." + c.get("pb").get(1))))))))); }
+
+fn trackLen(d: Data) -> Float {
+    s = 0.0;
+    for t in d.get("tracks") { s = (s + Geo.dist(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"))); }
+    return s;
+}
+
+fn restarts(d: Data, st: Data) {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    snap0 = st.get("snap0");
+    boost = {};
+    best = snapshot(d);
+    Sync.afterBoard(d);
+    bestOpen = openRats(d, st).length();
+    bestLen = trackLen(d);
+    // the connections still open now are the first to be boosted
+    for r in openRats(d, st) { boost.set(connKey(mkConn(d, tbl, r)), 1); }
+    pass = 0;
+    t0 = Host.ticks();
+    while ((bestOpen > 0) and ((pass < 10) and ((Host.ticks() - t0) < 15000.0))) {
+        pass++;
+        restore(d, snap0);
+        Sync.afterBoard(d);
+        Drc.buildObs(d, oid, tbl);
+        q = [];
+        for r in openRats(d, st) {
+            c = mkConn(d, tbl, r);
+            b = boost.get(connKey(c));
+            if (empty(b)) { b = 0; }
+            c.set("key", ((0.0 - (b * 1000000.0)) + c.get("len")));
+            q.add(c);
+        }
+        a = 0;
+        n = q.length();
+        while (a < n) {
+            bi = a;
+            b2 = (a + 1);
+            while (b2 < n) { if (q.get(b2).get("key") < q.get(bi).get("key")) { bi = b2; } b2++; }
+            tmp = q.get(a); q.set(a, q.get(bi)); q.set(bi, tmp);
+            a++;
+        }
+        for c in q {
+            ok = routeOne(d, st, c);
+            if (not ok) {
+                k = connKey(c);
+                b = boost.get(k);
+                if (empty(b)) { b = 0; }
+                boost.set(k, (b + 1));
+            }
+        }
+        Sync.afterBoard(d);
+        no = openRats(d, st).length();
+        len = trackLen(d);
+        if ((no < bestOpen) or ((no == bestOpen) and (len < bestLen))) { bestOpen = no; bestLen = len; best = snapshot(d); }
+    }
+    restore(d, best);
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    st.get("log").add(J(["restarts: ", pass, " pass(es), ", bestOpen, " open"]));
+    st.set("failed", []);
+    seen = {};
+    for r in openRats(d, st) { nm = Net.netName(d, r.get(4)); if (not seen.has(nm)) { seen.set(nm, true); st.get("failed").add(nm); } }
+}
+
+fn J(items: List) -> String {
+    s = "";
+    for it in items { s = (s + ("" + it)); }
+    return s;
+}
+
+
+// ---- scope API (what the editor and the bench call) ---------------------------------------------------------------------------
+// scope: {"mode": "all" | "unrouted" | "nets" | "conn", "nets": [net names], "conn": k}
+//   all       rip up every track and via, then route every connection
+//   unrouted  keep all copper, route only what is still open (hand-routed copper stays)
+//   nets      rip up the listed nets (one trace = a net of two pads, a group = several nets), route those
+//   conn      rip up the first listed net and route its k-th open connection only
+// Returns the router state for step(); the options of the router (order, via cost ...) are in opts.
+fn scopeOpts(scope: Data, opts: Data) -> Data {
+    o = Json.decode(Json.encode(opts));
+    mode = ("" + scope.get("mode"));
+    if ((mode == "nets") or (mode == "conn")) { o.set("nets", scope.get("nets")); }
+    if (mode == "conn") { o.set("conn", scope.get("conn")); }
+    return o;
+}
+
+fn ripScope(d: Data, scope: Data) {
+    mode = ("" + scope.get("mode"));
+    if (mode == "all") { ripAll(d); }
+    if ((mode == "nets") or (mode == "conn")) { for nm in scope.get("nets") { ripNet(d, nm); } }
+    Sync.afterBoard(d);
+}
+
+fn begin(d: Data, u: Data, scope: Data, opts: Data) -> Data {
+    ripScope(d, scope);
+    // what is on the board after the scope's nets are ripped is hand routing as far as the rip-up goes (the caller keeps opts for later passes)
+    opts.set("fixedNames", fixedNames(d, opts));
+    return init(d, u, scopeOpts(scope, opts));
+}
+
+// blocking run (tests, command line): the A* router with the same second pass for what a first pass leaves open
+fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
+    st = begin(d, u, scope, opts);
+    while (step(d, st, 400.0) < 1.0) { }
+    pass = 1;
+    while ((pass < 2) and (Rats.compute(d).length() > 0)) {
+        Hm.free(st.get("tbl"));
+        st = init(d, u, scopeOpts(scope, opts));
+        while (step(d, st, 400.0) < 1.0) { }
+        pass++;
+    }
+    return st;
+}

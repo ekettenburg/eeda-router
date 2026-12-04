@@ -1,0 +1,67 @@
+class SesIn;
+use Sx;
+use Drc;
+use Mx;
+
+// Specctra session (SES) reader: the traces and vias an external router produced.
+//   read(d, text, tbl) -> {tracks: [...], vias: [...]}   (not yet added to the design)
+
+fn read(d: Data, text: String, tbl: Int) -> Data {
+    root = Sx.parse(text);
+    routes = Sx.find(root, "routes");
+    res = Sx.find(routes, "resolution");
+    per = 10.0;
+    if (res.length() > 2) { per = Sx.num(res, 2); }
+    unitMm = (1000.0 * per);
+    if (Sx.atom(res, 1) == "mm") { unitMm = per; }
+    tracks = [];
+    vias = [];
+    for net in Sx.findAll(Sx.find(routes, "network_out"), "net") {
+        nm = Sx.atom(net, 1);
+        for w in Sx.findAll(net, "wire") {
+            p = Sx.find(w, "path");
+            if (p.length() > 6) {
+                ly = Sx.atom(p, 1);
+                wd = (Sx.num(p, 2) / unitMm);
+                k = 3;
+                while ((k + 3) < p.length()) {
+                    x1 = (Sx.num(p, k) / unitMm);
+                    y1 = (0.0 - (Sx.num(p, (k + 1)) / unitMm));
+                    x2 = (Sx.num(p, (k + 2)) / unitMm);
+                    y2 = (0.0 - (Sx.num(p, (k + 3)) / unitMm));
+                    if (Geo.dist(x1, y1, x2, y2) > 0.0005) { tracks.add({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "w": wd, "layer": ly, "net": nm}); }
+                    k = (k + 2);
+                }
+            }
+        }
+        // curves (qarc layer width x1 y1 x2 y2 cx cy: counter-clockwise from start to end round the centre) become short chords
+        for w in Sx.findAll(net, "wire") {
+            for qa in Sx.findAll(w, "qarc") {
+                if (qa.length() > 8) {
+                    ly = Sx.atom(qa, 1);
+                    wd = (Sx.num(qa, 2) / unitMm);
+                    sx = Sx.num(qa, 3); sy = Sx.num(qa, 4); ex = Sx.num(qa, 5); ey = Sx.num(qa, 6); cx = Sx.num(qa, 7); cy = Sx.num(qa, 8);
+                    a0 = Mx.atan2((sy - cy), (sx - cx));
+                    a1 = Mx.atan2((ey - cy), (ex - cx));
+                    sw = (a1 - a0);
+                    while (sw <= 0.0) { sw = (sw + 6.283185307179586); }
+                    r = Geo.dist(sx, sy, cx, cy);
+                    nseg = Mx.toInt((sw / 0.2)) + 1;
+                    px = sx; py = sy;
+                    k = 1;
+                    while (k <= nseg) {
+                        qx = ex; qy = ey;
+                        if (k < nseg) { an = (a0 + ((sw * k) / nseg)); qx = (cx + (r * Mx.cos(an))); qy = (cy + (r * Mx.sin(an))); }
+                        if (Geo.dist(px, py, qx, qy) > 0.5) { tracks.add({"x1": (px / unitMm), "y1": (0.0 - (py / unitMm)), "x2": (qx / unitMm), "y2": (0.0 - (qy / unitMm)), "w": wd, "layer": ly, "net": nm}); }
+                        px = qx; py = qy;
+                        k++;
+                    }
+                }
+            }
+        }
+        for v in Sx.findAll(net, "via") {
+            vias.add({"x": (Sx.num(v, 2) / unitMm), "y": (0.0 - (Sx.num(v, 3) / unitMm)), "dia": Drc.lookup(tbl, "v", nm), "drill": Drc.lookup(tbl, "d", nm), "net": nm});
+        }
+    }
+    return {"tracks": tracks, "vias": vias};
+}

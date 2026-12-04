@@ -1,0 +1,6 @@
+build/
+core
+router
+results/
+*.bin
+*.autosave

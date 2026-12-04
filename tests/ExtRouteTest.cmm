@@ -1,0 +1,66 @@
+class ExtRouteTest;
+use Doc;
+use Demo;
+use Net;
+use Rats;
+use Drc;
+use Obs;
+use Sync;
+use Setup;
+use DsnOut;
+use SesIn;
+use ExtRoute;
+
+fn say(ok: Bool, name: String) {
+    if (ok) { Console.println(("PASS  " + name)); } else { Console.println(("FAIL  " + name)); }
+}
+
+fn balanced(s: String) -> Bool {
+    n = 0;
+    k = 0;
+    while (k < s.length()) {
+        c = s.substring(k, (k + 1));
+        if (c == "(") { n++; }
+        if (c == ")") { n = (n - 1); }
+        if (n < 0) { return false; }
+        k++;
+    }
+    return (n == 0);
+}
+
+fn main() {
+    d = Doc.create("t");
+    Demo.build(d);
+    Sync.afterBoard(d);
+    dsn = DsnOut.write(d, []);
+    say(balanced(dsn), "dsn: balanced parentheses");
+    say((dsn.indexOf("(structure") >= 0), "dsn: has a structure");
+    say(((dsn.indexOf("(placement") >= 0) and (dsn.indexOf("(network") >= 0)), "dsn: placement and network");
+    say((dsn.indexOf("(pins") >= 0), "dsn: nets list their pins");
+    // session import: path and via, y flipped, 0.1 um units
+    ses = "(session x (routes (resolution um 10) (network_out (net \"N1\" (wire (path F.Cu 2500 100000 -200000 150000 -200000 150000 -250000)) (via \"Via[0-1]_800:400_um\" 150000 -250000)))))";
+    tbl = Drc.classTable(d);
+    got = SesIn.read(d, ses, tbl);
+    say((got.get("tracks").length() == 2), "ses: two segments from a three-point path");
+    t0 = got.get("tracks").get(0);
+    say(((Math.abs((t0.get("x1") - 10.0)) < 0.001) and (Math.abs((t0.get("y1") - 20.0)) < 0.001)), "ses: mm coordinates, y flipped");
+    say((Math.abs((t0.get("w") - 0.25)) < 0.001), "ses: track width");
+    say((got.get("vias").length() == 1), "ses: via read");
+    // the whole round trip when the engine is installed
+    Setup.get(d).set("routeEngine", "weave");
+    if (ExtRoute.available(d)) {
+        d.set("tracks", []);
+        d.set("vias", []);
+        Sync.afterBoard(d);
+        res = ExtRoute.runSync(d, "all", "");
+        say((res.get("ok") == true), "weave: produced a session");
+        say((res.get("tracks") > 0), "weave: traces imported");
+        say((res.get("open") <= 2), ("weave: few connections left open (" + (res.get("open") + ")")));
+        oid = Obs.create();
+        tb = Drc.classTable(d);
+        Drc.buildObs(d, oid, tb);
+        errs = 0;
+        for m in Drc.check(d, oid, tb) { if (("" + m).indexOf("clearance") >= 0) { errs++; } }
+        say((errs == 0), ("weave: no clearance violations (" + (errs + ")")));
+    } else { Console.println("SKIP  weave engine not installed"); }
+}

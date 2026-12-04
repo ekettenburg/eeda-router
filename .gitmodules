@@ -1,0 +1,7 @@
+[submodule "reference/WeaveEngine"]
+	path = reference/WeaveEngine
+	url = https://github.com/c28ba/WeaveEngine.git
+[submodule "reference/freerouting"]
+	path = reference/freerouting
+	url = https://github.com/freerouting/freerouting.git
+	shallow = true

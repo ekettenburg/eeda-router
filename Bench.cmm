@@ -1,0 +1,16 @@
+class Bench;
+use Host;
+use Obs;
+use AutoRoute;
+use Score;
+
+// eeda-router bench: route a board with the A* router and print one RESULT line (score 0-100, see docs/scoring.md).
+//   bench BOARD.kicad_pcb|.kicad_pro [--mode all|unrouted|half|nets:A,B|conn:NET#k|measure:FILE] [--baseline FILE] [--ses FILE] [--out FILE.kicad_pcb]
+
+fn main() {
+    ctx = Score.setup(Sys.args());
+    if (ctx.get("done") == true) { return 0.0; }
+    AutoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), {"order": "short"});
+    Score.finish(ctx, "astar", {});
+    return 0.0;
+}

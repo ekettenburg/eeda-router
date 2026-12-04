@@ -1,0 +1,346 @@
+class Score;
+use Doc;
+use Net;
+use Kicad;
+use Drc;
+use Obs;
+use Rats;
+use Host;
+use Mx;
+use Sync;
+use Zones;
+use SesIn;
+use KicadOut;
+
+// Scoring and board handling shared by the bench programs of eeda-router and eeda-topo (see docs/scoring.md).
+//
+//   score = 90 * (connections routed / connections to route)
+//         + up to 10 for length and vias against the reference (only when everything is routed)
+//
+// The reference is the better of the hand routing and the best example router on the board (baseline.json next to the board).
+
+fn tlen(d: Data) -> Float {
+    s = 0.0;
+    for t in d.get("tracks") { s = (s + Geo.dist(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"))); }
+    return s;
+}
+
+fn toI(s: String, dflt: Int) -> Int {
+    let v = s.toInt() else { return dflt; };
+    return v;
+}
+
+fn toF(s: String, dflt: Float) -> Float {
+    let v = s.toFloat() else { return dflt; };
+    return v;
+}
+
+fn clamp01(x: Float) -> Float {
+    if (x < 0.0) { return 0.0; }
+    if (x > 1.0) { return 1.0; }
+    return x;
+}
+
+// the board with its tracks and vias as they are in the file
+fn load(path: String) -> Data {
+    d = Doc.create("bench");
+    Kicad.openProject(d, path);
+    Sync.afterBoard(d);
+    return d;
+}
+
+fn dirOf(path: String) -> String {
+    p = path.split("/");
+    if (p.length() < 2) { return "."; }
+    out = "";
+    k = 0;
+    while (k < (p.length() - 1)) { if (k > 0) { out = (out + "/"); } out = (out + p.get(k)); k++; }
+    if (out == "") { return "/"; }
+    return out;
+}
+
+fn nameOf(path: String) -> String {
+    p = path.split("/");
+    n = p.get((p.length() - 1));
+    k2 = n.indexOf(".");
+    if (k2 > 0) { n = n.substring(0, k2); }
+    return n;
+}
+
+// a Specctra session (the output of Weave or Freerouting) laid onto the board
+fn importSes(d: Data, path: String) -> Int {
+    ses = Mx.readFile(path);
+    if (ses == "") { return 0; }
+    tbl = Drc.classTable(d);
+    got = SesIn.read(d, ses, tbl);
+    for t in got.get("tracks") { d.get("tracks").add(t); }
+    for v in got.get("vias") { d.get("vias").add(v); }
+    Hm.free(tbl);
+    Sync.afterBoard(d);
+    return got.get("tracks").length();
+}
+
+fn openCount(d: Data) -> Int {
+    Zones.fillAll(d);
+    return Rats.compute(d).length();
+}
+
+// open connections of the given nets (all when none are given)
+fn openIn(d: Data, nets: List) -> Int {
+    Zones.fillAll(d);
+    rr = Rats.compute(d);
+    if (empty(nets)) { return rr.length(); }
+    n = 0;
+    for r in rr { nm = ("" + Net.netName(d, r.get(4))); for x in nets { if (x == nm) { n++; } } }
+    return n;
+}
+
+// design-rule messages that involve a track or a via
+fn drcTrackVia(d: Data, u: Data) -> Int {
+    tbl = Drc.classTable(d);
+    Drc.buildObs(d, u.get("obs"), tbl);
+    em = Drc.check(d, u.get("obs"), tbl);
+    n = 0;
+    kinds = {};
+    for e in em {
+        mm = ("" + e.get("msg"));
+        if ((mm.indexOf("track") >= 0) or (mm.indexOf("via") >= 0)) {
+            n++;
+            kk = mm;
+            if (kk.length() > 22) { kk = kk.substring(0, 22); }
+            if (not kinds.has(kk)) { kinds.set(kk, 0); }
+            kinds.set(kk, (kinds.get(kk) + 1));
+            if (n <= 5) { if (not empty(Sys.env("EEDA_BENCH_DRC"))) { Console.println(("drc: " + Json.encode(e))); } }
+        }
+    }
+    if (not empty(Sys.env("EEDA_BENCH_DRC"))) { Console.println(("drc kinds: " + Json.encode(kinds))); }
+    Hm.free(tbl);
+    return n;
+}
+
+// numbers of the board as it stands
+fn measure(d: Data, u: Data) -> Data {
+    return {"open": openCount(d), "tracks": d.get("tracks").length(), "vias": d.get("vias").length(), "length": tlen(d), "drc": drcTrackVia(d, u)};
+}
+
+// the copper of nets whose number is a multiple of k is taken away, the rest stays (a half routed board)
+fn stripEvery(d: Data, k: Int) -> Int {
+    gone = {};
+    n = 0;
+    ni = 0;
+    for nm in d.get("nets") {
+        if (((ni % k) == 0) and (ni > 0)) { gone.set(("" + Net.netName(d, ni)), true); n++; }
+        ni++;
+    }
+    kt = [];
+    for t in d.get("tracks") { if (not gone.has(("" + t.get("net")))) { kt.add(t); } }
+    kv = [];
+    for v in d.get("vias") { if (not gone.has(("" + v.get("net")))) { kv.add(v); } }
+    d.set("tracks", kt);
+    d.set("vias", kv);
+    Sync.afterBoard(d);
+    return n;
+}
+
+// the nets that have copper on the board, by name
+fn routedNets(d: Data) -> List {
+    seen = {};
+    out = [];
+    for t in d.get("tracks") { nm = ("" + t.get("net")); if (not seen.has(nm)) { seen.set(nm, true); out.add(nm); } }
+    return out;
+}
+
+// how much of the copper that was there before is still the same (hand routing must survive a route-unrouted run)
+fn kept(before: List, d: Data) -> Float {
+    if (before.length() == 0) { return 1.0; }
+    now = {};
+    for t in d.get("tracks") { now.set(Json.encode(t), true); }
+    k = 0;
+    shown = 0;
+    for t in before { if (now.has(t)) { k++; } else { if ((shown < 3) and (not empty(Sys.env("EEDA_BENCH_DRC")))) { shown++; Console.println(("lost " + t)); } } }
+    return ((k * 1.0) / before.length());
+}
+
+// a baseline file: {"hand": {...} or null, "weave": {...}, "freerouting": {...}}, each {"total", "open", "vias", "length"}
+fn baseline(path: String) -> Data {
+    txt = Mx.readFile(path);
+    if (txt == "") { return {}; }
+    return Json.decode(txt);
+}
+
+// the better of the references for one figure ("vias" or "length"): the smallest of those that routed everything, else of all
+fn refValue(bl: Data, key: String) -> Float {
+    best = -1.0;
+    for who in ["hand", "weave", "freerouting"] {
+        r = bl.get(who);
+        if ((not empty(r)) and (r.get("open") == 0)) {
+            v = r.get(key);
+            if ((best < 0.0) or (v < best)) { best = v; }
+        }
+    }
+    if (best >= 0.0) { return best; }
+    for who in ["hand", "weave", "freerouting"] {
+        r = bl.get(who);
+        if (not empty(r)) {
+            v = r.get(key);
+            if ((best < 0.0) or (v < best)) { best = v; }
+        }
+    }
+    return best;
+}
+
+// the score of a result; total = connections that were to be routed, m = measure() after routing
+fn score(total: Int, m: Data, bl: Data) -> Data {
+    routed = total - m.get("open");
+    if (routed < 0) { routed = 0; }
+    frac = 1.0;
+    if (total > 0) { frac = ((routed * 1.0) / total); }
+    s90 = (90.0 * frac);
+    bonus = 0.0;
+    fl = -1.0;
+    fv = -1.0;
+    if ((m.get("open") == 0) or (total == 0)) {
+        rl = refValue(bl, "length");
+        rv = refValue(bl, "vias");
+        if (rl > 0.0) {
+            rho = (rl / Math.max(m.get("length"), 0.001));
+            fl = clamp01(((rho - 0.5) / 0.5));
+        }
+        if (rv >= 0.0) {
+            rho = ((rv + 1.0) / (m.get("vias") + 1.0));
+            fv = clamp01(((rho - 0.5) / 0.5));
+        }
+        if ((fl >= 0.0) and (fv >= 0.0)) { bonus = (10.0 * ((fl + fv) / 2.0)); }
+        else { if (fl >= 0.0) { bonus = (10.0 * fl); } else { if (fv >= 0.0) { bonus = (10.0 * fv); } } }
+    }
+    return {"routed": routed, "total": total, "base": s90, "bonus": bonus, "score": (s90 + bonus), "fLen": fl, "fVia": fv};
+}
+
+fn round1(x: Float) -> Float {
+    return (Mx.round(x * 10.0) / 10.0);
+}
+
+// the one line the scripts collect
+fn result(board: String, engine: String, mode: String, sc: Data, m: Data, secs: Float, extra: Data) {
+    r = {"board": board, "engine": engine, "mode": mode, "score": round1(sc.get("score")), "base": round1(sc.get("base")), "bonus": round1(sc.get("bonus")),
+         "routed": sc.get("routed"), "total": sc.get("total"), "open": m.get("open"), "vias": m.get("vias"), "length": round1(m.get("length")), "drc": m.get("drc"), "secs": round1(secs)};
+    for k in extra.keys() { r.set(k, extra.get(k)); }
+    Console.println(("RESULT " + Json.encode(r)));
+}
+
+
+// ---- the command line shared by the benches --------------------------------------------------------------------------------------
+// args: [exe, BOARD, --mode MODE, --baseline FILE, --ses FILE, --out FILE ...]; modes in docs/testing.md
+fn arg(a: List, name: String, dflt: String) -> String {
+    k = 2;
+    while (k < a.length()) { if ((a.get(k) == name) and ((k + 1) < a.length())) { return a.get((k + 1)); } k++; }
+    return dflt;
+}
+
+fn flag(a: List, name: String) -> Bool {
+    k = 2;
+    while (k < a.length()) { if (a.get(k) == name) { return true; } k++; }
+    return false;
+}
+
+// loads the board, makes the starting state of the mode (stripped, half routed, ...) and counts what is to be routed.
+// Returns {"done": true} when the mode needs no routing (measure:), else the context for finish().
+fn setup(a: List) -> Data {
+    if (a.length() < 2) { Console.println("usage: bench BOARD [--mode all|unrouted|half|nets:A,B|conn:NET#k|measure:FILE] [--baseline FILE] [--ses FILE] [--out FILE]"); return {"done": true}; }
+    path = a.get(1);
+    mode = arg(a, "--mode", "all");
+    dir = dirOf(path);
+    ses = arg(a, "--ses", (dir + "/weave.ses"));
+    d = load(path);
+    u = {"obs": Obs.create()};
+    ctx = {"done": false, "d": d, "u": u, "name": nameOf(path), "mode": mode, "a": a, "t0": Host.ticks(), "scope": {"mode": "all"}, "bl": baseline(arg(a, "--baseline", (dir + "/baseline.json")))};
+    if (mode == "info") {
+        // nets with their open connections on the bare board, for choosing nets: and conn: modes
+        cnt = {};
+        for r in Rats.compute(d) { nm = ("" + Net.netName(d, r.get(4))); if (not cnt.has(nm)) { cnt.set(nm, 0); } cnt.set(nm, (cnt.get(nm) + 1)); }
+        names = cnt.keys();
+        n = names.length();
+        a9 = 0;
+        while (a9 < n) { b9 = a9; k9 = (a9 + 1); while (k9 < n) { if (cnt.get(names.get(k9)) > cnt.get(names.get(b9))) { b9 = k9; } k9++; } t9 = names.get(a9); names.set(a9, names.get(b9)); names.set(b9, t9); a9++; }
+        k9 = 0;
+        while ((k9 < n) and (k9 < 40)) { Console.println(("NET " + (names.get(k9) + (" " + cnt.get(names.get(k9)))))); k9++; }
+        ctx.set("done", true);
+        return ctx;
+    }
+    if (mode.startsWith("measure:")) {
+        tot0 = openCount(d);
+        importSes(d, mode.substring(8, mode.length()));
+        m = measure(d, u);
+        if (not empty(Sys.env("EEDA_BENCH_DRC"))) {
+            cnt2 = {};
+            for r in Rats.compute(d) { nm = ("" + Net.netName(d, r.get(4))); if (not cnt2.has(nm)) { cnt2.set(nm, 0); } cnt2.set(nm, (cnt2.get(nm) + 1)); }
+            Console.println(("tracks " + (d.get("tracks").length() + (" open per net: " + Json.encode(cnt2)))));
+            k2 = 0;
+            for r in Rats.compute(d) { if (Net.netName(d, r.get(4)) == "Net-(D1-Pad2)") { Console.println(("open conn: " + Json.encode(r))); } k2++; }
+        }
+        Console.println(("BASELINE " + Json.encode({"total": tot0, "open": m.get("open"), "vias": m.get("vias"), "length": round1(m.get("length")), "drc": m.get("drc")})));
+        ctx.set("done", true);
+        return ctx;
+    }
+    scope = {"mode": "all"};
+    if (mode == "all") { d.set("tracks", []); d.set("vias", []); Sync.afterBoard(d); }
+    else {
+        if (mode == "unrouted") { scope = {"mode": "unrouted"}; }
+        else {
+            if (importSes(d, ses) == 0) { Console.println(("no session " + (ses + " to start from"))); ctx.set("done", true); return ctx; }
+            if (mode == "half") { stripEvery(d, 3); scope = {"mode": "unrouted"}; }
+            if (mode.startsWith("nets:")) { scope = {"mode": "nets", "nets": mode.substring(5, mode.length()).split(",")}; }
+            if (mode.startsWith("conn:")) {
+                p = mode.substring(5, mode.length()).split("#");
+                scope = {"mode": "conn", "nets": [p.get(0)], "conn": toI(p.get(1), 0)};
+            }
+        }
+    }
+    // the scope's nets are ripped up first; what is open then is what has to be routed
+    ripScope(d, scope);
+    total = openIn(d, scope.get("nets"));
+    if (scope.get("mode") == "conn") { total = 1; }
+    keep = [];
+    for t in d.get("tracks") { keep.add(Json.encode(t)); }
+    ctx.set("drc0", 0);
+    if (mode != "all") { ctx.set("drc0", drcTrackVia(d, u)); }
+    ctx.set("scope", scope);
+    ctx.set("total", total);
+    ctx.set("keep", keep);
+    Console.println(("board " + (ctx.get("name") + (": " + (total + (" connections to route, mode " + mode))))));
+    return ctx;
+}
+
+// the same ripping the routers' begin() does (kept here so the bench can count before it routes)
+fn ripScope(d: Data, scope: Data) {
+    mode = ("" + scope.get("mode"));
+    if (mode == "all") { d.set("tracks", []); d.set("vias", []); }
+    if ((mode == "nets") or (mode == "conn")) {
+        for nm in scope.get("nets") {
+            kt = [];
+            for t in d.get("tracks") { if (t.get("net") != nm) { kt.add(t); } }
+            d.set("tracks", kt);
+            kv = [];
+            for v in d.get("vias") { if (v.get("net") != nm) { kv.add(v); } }
+            d.set("vias", kv);
+        }
+    }
+    Sync.afterBoard(d);
+}
+
+fn finish(ctx: Data, engine: String, extra: Data) {
+    d = ctx.get("d");
+    u = ctx.get("u");
+    scope = ctx.get("scope");
+    secs = ((Host.ticks() - ctx.get("t0")) / 1000.0);
+    m = measure(d, u);
+    m.set("open", openIn(d, scope.get("nets")));
+    if (scope.get("mode") == "conn") { m.set("open", 0); if (d.get("tracks").length() <= ctx.get("keep").length()) { m.set("open", 1); } }
+    sc = score(ctx.get("total"), m, ctx.get("bl"));
+    if (not empty(Sys.env("EEDA_BENCH_DRC"))) { if (ctx.get("keep").length() > 0) { Console.println(("keep0 " + ctx.get("keep").get(0))); Console.println(("now0  " + Json.encode(d.get("tracks").get(0)))); } }
+    extra.set("kept", round1(100.0 * kept(ctx.get("keep"), d)));
+    extra.set("drcNew", Math.max(0, (m.get("drc") - ctx.get("drc0"))));
+    result(ctx.get("name"), engine, ctx.get("mode"), sc, m, secs, extra);
+    out = arg(ctx.get("a"), "--out", "");
+    if (out != "") { File.write(out, KicadOut.board(d)); }
+}

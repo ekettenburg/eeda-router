@@ -1,0 +1,108 @@
+class ExtRoute;
+use Doc;
+use Net;
+use Rats;
+use Drc;
+use Sync;
+use DsnOut;
+use SesIn;
+use KicadOut;
+use AutoRoute;
+use Setup;
+
+// External autorouter: WeaveEngine (https://github.com/c28ba/WeaveEngine), a topology-first router that reads a
+// Specctra DSN and writes a session. The design is exported to a temporary folder (DSN + KiCad board/project beside it,
+// as WeaveEngine wants), the engine runs as a child process, and its session is imported as tracks and vias.
+//   Setup: d.setup.routeEngine = "eeda" | "weave", d.setup.weaveCmd = command ("weaveengine" by default)
+
+fn J(items: List) -> String {
+    s = "";
+    for it in items { s = (s + ("" + it)); }
+    return s;
+}
+
+fn q1(s: String) -> String { return ("'" + (("" + s).replace("'", "'\\''") + "'")); }
+
+fn engine(d: Data) -> String {
+    e = Setup.get(d).get("routeEngine");
+    if (e == "weave") { return "weave"; }
+    return "eeda";
+}
+
+fn cmdOf(d: Data) -> String {
+    c = Setup.get(d).get("weaveCmd");
+    if (empty(c) or (c == "")) { return "weaveengine"; }
+    return c;
+}
+
+fn available(d: Data) -> Bool {
+    c = cmdOf(d);
+    if (c.indexOf("/") >= 0) { return (Sys.shell(("test -x " + q1(c))) == 0); }
+    out = Sys.exec(("command -v " + (q1(c) + " 2>/dev/null")));
+    return (out.trim() != "");
+}
+
+// nets that stay as they are for the mode ("all": none; "unrouted": the fully connected ones; "net": all but one)
+fn skipNets(d: Data, mode: String, net: String) -> List {
+    open = {};
+    for r in Rats.compute(d) { open.set(Net.netName(d, r.get(4)), true); }
+    out = [];
+    for n in d.get("nets") {
+        nm = n.get("name");
+        if (mode == "unrouted") { if (not open.has(nm)) { out.add(nm); } }
+        if (mode == "net") { if (nm != net) { out.add(nm); } }
+    }
+    return out;
+}
+
+// Exports and starts the engine in the background. Returns {dir, skip, mode}; poll with done()/finish().
+fn start(d: Data, mode: String, net: String) -> Data {
+    skip = skipNets(d, mode, net);
+    if (mode == "unrouted") { for r in Rats.compute(d) { AutoRoute.ripNet(d, Net.netName(d, r.get(4))); } }
+    if (mode == "net") { AutoRoute.ripNet(d, net); }
+    Sync.afterBoard(d);
+    dir = Sys.exec("mktemp -d").trim();
+    for f in KicadOut.projectFiles(d) {
+        nm = ("" + f.get("name"));
+        if (nm.endsWith(".kicad_pcb")) { File.write((dir + "/board.kicad_pcb"), f.get("content")); }
+        if (nm.endsWith(".kicad_pro")) { File.write((dir + "/board.kicad_pro"), f.get("content")); }
+    }
+    File.write((dir + "/board.dsn"), DsnOut.write(d, skip));
+    cmd = J(["cd ", q1(dir), " && ( ", q1(cmdOf(d)), " board.dsn -o board.ses --quiet --no-ses-arcs"]);
+    for s in skip { cmd = (cmd + (" --skip-net " + q1(s))); }
+    cmd = (cmd + " > log.txt 2>&1; echo $? > done ) > /dev/null 2>&1 &");
+    Sys.shell(cmd);
+    return {"dir": dir, "skip": skip, "mode": mode, "running": true};
+}
+
+fn done(job: Data) -> Bool {
+    return (Sys.shell(("test -f " + q1((job.get("dir") + "/done")))) == 0);
+}
+
+// Imports the session. Returns {ok, routed(tracks), vias, open, log}
+fn finish(d: Data, job: Data) -> Data {
+    dir = job.get("dir");
+    log = Sys.exec(J(["tail -n 12 ", q1((dir + "/log.txt")), " 2>/dev/null"]));
+    ses = Mx.readFile((dir + "/board.ses"));
+    if (ses == "") {
+        Sys.shell(J(["rm -rf ", q1(dir)]));
+        return {"ok": false, "tracks": 0, "vias": 0, "open": Rats.compute(d).length(), "log": log};
+    }
+    tbl = Drc.classTable(d);
+    got = SesIn.read(d, ses, tbl);
+    skipSet = {};
+    for s in job.get("skip") { skipSet.set(s, true); }
+    for t in got.get("tracks") { if (not skipSet.has(t.get("net"))) { d.get("tracks").add(t); } }
+    for v in got.get("vias") { if (not skipSet.has(v.get("net"))) { d.get("vias").add(v); } }
+    Hm.free(tbl);
+    Sync.afterBoard(d);
+    Sys.shell(J(["rm -rf ", q1(dir)]));
+    return {"ok": true, "tracks": got.get("tracks").length(), "vias": got.get("vias").length(), "open": Rats.compute(d).length(), "log": log};
+}
+
+// Blocking variant (CLI/agent use, tests).
+fn runSync(d: Data, mode: String, net: String) -> Data {
+    job = start(d, mode, net);
+    while (not done(job)) { Sys.exec("sleep 0.3"); }
+    return finish(d, job);
+}
