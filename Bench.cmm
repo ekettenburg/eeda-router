@@ -34,6 +34,7 @@ fn main() {
     a = Sys.args();
     ctx = Score.setup(a);
     if (ctx.get("done") == true) { return 0.0; }
+    if (not empty(Sys.env("EEDA_BENCH_LOG"))) { Console.println(("pairs: " + Json.encode(ctx.get("d").get("pairs")))); }
     st = AutoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), opts(a));
     if (not empty(Sys.env("EEDA_BENCH_LOG"))) { for ln in st.get("log") { Console.println(("log: " + ln)); } }
     Score.finish(ctx, "astar", {});
