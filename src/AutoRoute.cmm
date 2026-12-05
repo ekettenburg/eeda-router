@@ -2124,6 +2124,8 @@ fn unvia(d: Data, st: Data) -> Int {
                     if (ok) { ok = (netOpen(d, ripped, pads) == 0); }
                 }
             }
+            // a via the new route leaves on one layer only (the far via of a layer change) goes too
+            if (ok) { pruneVias(d, fx); }
             nvAll1 = d.get("vias").length();
             lenAll1 = trackLen(d);
             open1 = 0;
@@ -2404,10 +2406,41 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
     ey = t.get("y1");
     if (Geo.dist(ex, ey, vx, vy) < 0.02) { ex = t.get("x2"); ey = t.get("y2"); }
     ly = Colors.layerIndex(t.get("layer"));
-    // the far end is on a pad of the net (its centre)
+    // the stub runs from the via to a pad of the net: a chain of tracks on one layer without branches (at most 8), ending inside the pad
+    chain = [ti];
     pd0 = -1;
-    k = 0;
-    for pd in pads { if ((pd0 < 0) and ((pd.get(7) == ni) and (Geo.dist(pd.get(2), pd.get(3), ex, ey) < 0.02))) { pd0 = k; } k++; }
+    hop = 0;
+    while ((pd0 < 0) and (hop < 8)) {
+        k = 0;
+        for pd in pads {
+            if ((pd0 < 0) and ((pd.get(7) == ni) and Sync.layerMatch(pd.get(6), Colors.layerName(ly)))) {
+                if (Geo.ptPad(ex, ey, pd.get(2), pd.get(3), pd.get(9), pd.get(10), pd.get(8)) < 0.001) { pd0 = k; }
+            }
+            k++;
+        }
+        if (pd0 < 0) {
+            nxt = -1;
+            nn = 0;
+            k = 0;
+            for t2 in d.get("tracks") {
+                if ((t2.get("net") == nm) and (not hasInt(chain, k))) {
+                    if ((Geo.dist(t2.get("x1"), t2.get("y1"), ex, ey) < 0.02) or (Geo.dist(t2.get("x2"), t2.get("y2"), ex, ey) < 0.02)) { nxt = k; nn++; }
+                }
+                k++;
+            }
+            for v2 in d.get("vias") { if ((v2.get("net") == nm) and (Geo.dist(v2.get("x"), v2.get("y"), ex, ey) < 0.02)) { nn = 9; } }
+            if (nn != 1) { hop = 99; }
+            else {
+                t2 = d.get("tracks").get(nxt);
+                if (Colors.layerIndex(t2.get("layer")) != ly) { hop = 99; }
+                else {
+                    chain.add(nxt);
+                    if (Geo.dist(t2.get("x1"), t2.get("y1"), ex, ey) < 0.02) { ex = t2.get("x2"); ey = t2.get("y2"); } else { ex = t2.get("x1"); ey = t2.get("y1"); }
+                }
+            }
+            hop++;
+        }
+    }
     if (pd0 < 0) { mgWhy(st, "no pad end"); return false; }
     // nothing else of the net on the pad end (a pad with routing of its own is left alone)
     nt = 0;
@@ -2444,7 +2477,7 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
     for v in d.get("vias") { keepV.add((k != vi)); k++; }
     keepT = [];
     k = 0;
-    for t3 in d.get("tracks") { keepT.add((k != ti)); k++; }
+    for t3 in d.get("tracks") { keepT.add((not hasInt(chain, k))); k++; }
     used = false;
     while ((not used) and (tg.length() > 0)) {
         bi = 0;
