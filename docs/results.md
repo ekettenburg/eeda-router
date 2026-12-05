@@ -1,5 +1,25 @@
 # Results
 
+2026-12-05 (later), `scripts/run-parallel.sh -j 2`, mode all: every board fully routed, DRC clean
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs
+coldfire          all             95      478      478     0      480    7717.6    0      100    181.8
+hackrf-one        all             95      953      953     0      835    6970.5    0      100    325.4
+lily58-pro        all             100     311      311     0      50     3767.6    0      100    35.5
+pic-programmer    all             99.7    86       86      0      0      1480      0      100    0.8
+mean score 97.4 over 4 run(s)
+```
+
+* What closed the last connections: PathFinder negotiation with 60 s / 400 iterations instead of 6 s / 150 (coldfire's first pass left 13
+  open, now 1); pour stubs out of a fine-pitch pad along its long axis (a fan-out via beside the pin closed the next pins' way out); the
+  stitch rip-up may take another pour net's stub when that net stays joined (coldfire QFP pin 42: a decoupling cap on one side, the +3.3V
+  fan-out of pin 41 on the other); dogleg repair of a blocked hop onto a pad.
+* Remaining bonus on coldfire / hackrf-one is vias: 480 / 835 against 189 / 380 count nothing until below twice the reference. The A* prices a
+  via at a fixed 8 grid steps (core), and signals use the plane layers In1 / In2 too.
+* When a mode-all run leaves something open, `solve` runs negotiation variants from scratch and keeps the best (`variants`, `varMs`).
+
+
 2026-12-05, `scripts/run-parallel.sh -j 2`, mode all, eeda-router (A*, rip-up with pour stitching, via removal, up to 4 passes)
 
 ```

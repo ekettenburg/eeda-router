@@ -159,6 +159,9 @@ fn fanout(d: Data, oid: Int, tbl: Int) -> Int {
                             r0 = (lim - 1.2);
                             r0 = (r0 + ((viaD / 2.0) + (clr + 0.05)));
                             done = false;
+                            // out along the pad's long axis first (beside a fine-pitch pin the via would close the next pins' way out)
+                            ax9 = axisOf(pad.get("w"), pad.get("h"), Geo.padWorldAngle(p, pad));
+                            for ph in [0, 1] {
                             ring = 0;
                             while ((not done) and (ring < 4)) {
                                 r = (r0 + (ring * 0.35));
@@ -168,6 +171,8 @@ fn fanout(d: Data, oid: Int, tbl: Int) -> Int {
                                     vx = (q.get(0) + (r * Geo.cosd(ang)));
                                     vy = (q.get(1) + (r * Geo.sind(ang)));
                                     ok = inNetZone(d, nm, vx, vy);
+                                    if (ok and (ph == 0)) { ok = alongAxis(ax9, q.get(0), q.get(1), vx, vy); }
+                                    if (ok and (ph == 1)) { ok = (not alongAxis(ax9, q.get(0), q.get(1), vx, vy)); }
                                     ly = 0;
                                     while (ok and (ly < nl)) { if (not Obs.free(oid, ly, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) { ok = false; } ly++; }
                                     if (ok) { ok = Obs.free(oid, pl, ni, q.get(0), q.get(1), vx, vy, (w / 2.0), clr, 0); }
@@ -182,6 +187,7 @@ fn fanout(d: Data, oid: Int, tbl: Int) -> Int {
                                     k++;
                                 }
                                 ring++;
+                            }
                             }
                             if ((not done) and (nm == "+3.3V")) { Console.println(("fanout failed: " + (pi + ("." + (pad.get("num") + (" " + (Mx.fmt(q.get(0), 2) + ("," + Mx.fmt(q.get(1), 2))))))))); }
                         }
@@ -838,9 +844,11 @@ fn stitchPad(d: Data, st: Data, pi: Int, num: String, ni: Int) -> Bool {
             clr = Drc.lookup(tbl, "c", nm);
             viaD = Drc.lookup(tbl, "v", nm);
             viaDr = Drc.lookup(tbl, "d", nm);
+            ax9 = -1.0;
+            if (st.get("opts").get("noaxis") != true) { ax9 = axisOf(pad.get("w"), pad.get("h"), Geo.padWorldAngle(p, pad)); }
             // (Weave plan/fanout.join) a via of this net already near the pad: a short stub to it
             for sv in d.get("vias") {
-                if ((sv.get("net") == nm) and (Geo.dist(q.get(0), q.get(1), sv.get("x"), sv.get("y")) < 2.5)) {
+                if ((sv.get("net") == nm) and ((Geo.dist(q.get(0), q.get(1), sv.get("x"), sv.get("y")) < 2.5) and alongAxis(ax9, q.get(0), q.get(1), sv.get("x"), sv.get("y")))) {
                     if (Obs.free(oid, pl, ni, q.get(0), q.get(1), sv.get("x"), sv.get("y"), (w / 2.0), clr, 0)) {
                         addTracks(d, oid, tbl, pl, [q.get(0), q.get(1), sv.get("x"), sv.get("y")], nm, ni, w, clr);
                         Obs.build(oid, 3.0);
@@ -857,7 +865,7 @@ fn stitchPad(d: Data, st: Data, pi: Int, num: String, ni: Int) -> Bool {
                     ang = (k * 10.0);
                     vx = (q.get(0) + (r * Geo.cosd(ang)));
                     vy = (q.get(1) + (r * Geo.sind(ang)));
-                    ok = inNetZone(d, nm, vx, vy);
+                    ok = (inNetZone(d, nm, vx, vy) and alongAxis(ax9, q.get(0), q.get(1), vx, vy));
                     ly = 0;
                     while (ok and (ly < nl)) { if (not Obs.free(oid, ly, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) { ok = false; } ly++; }
                     if (ok) { ok = Obs.free(oid, pl, ni, q.get(0), q.get(1), vx, vy, (w / 2.0), clr, 0); }
@@ -872,7 +880,7 @@ fn stitchPad(d: Data, st: Data, pi: Int, num: String, ni: Int) -> Bool {
                 }
                 ring++;
             }
-            return stitchRoute(d, st, q, pm, nm, ni);
+            return stitchRoute(d, st, q, pm, nm, ni, ax9);
         }
     }
     return false;
@@ -889,6 +897,24 @@ fn zoneAt(d: Data, nm: String, x: Float, y: Float) -> Bool {
     }
     if (filled) { return false; }
     return inNetZone(d, nm, x, y);
+}
+
+// the long axis of an elongated pad in degrees, -1 for a round or square one (a stub from a fine-pitch pin leaves along it, not along the row)
+fn axisOf(w: Float, h: Float, ang: Float) -> Float {
+    a = Math.max(w, h);
+    b = Math.min(w, h);
+    if (a < (b * 1.5)) { return -1.0; }
+    if (w >= h) { return ang; }
+    return (ang + 90.0);
+}
+
+// is the direction from (px, py) to (x, y) within 35 degrees of the axis (either way)?
+fn alongAxis(axis: Float, px: Float, py: Float, x: Float, y: Float) -> Bool {
+    if (axis < 0.0) { return true; }
+    dd = Geo.dist(px, py, x, y);
+    if (dd < 0.001) { return true; }
+    c = ((((x - px) * Geo.cosd(axis)) + ((y - py) * Geo.sind(axis))) / dd);
+    return (Math.abs(c) >= 0.82);
 }
 
 // where pad num of part pi is: [x, y, layer mask], [] if there is no such pad
@@ -910,6 +936,8 @@ fn padAt(d: Data, pi: Int, num: String) -> List {
 fn stitchSoft(d: Data, st: Data, pa: List, ni: Int, hist: List, pads: List) -> Bool {
     pq = padAt(d, pa.get(0), pa.get(1));
     if (empty(pq)) { return false; }
+    ax9 = -1.0;
+    if (st.get("opts").get("noaxis") != true) { for pd in pads { if ((pd.get(0) == pa.get(0)) and (pd.get(1) == pa.get(1))) { ax9 = axisOf(pd.get(9), pd.get(10), pd.get(8)); } } }
     oid = st.get("oid");
     tbl = st.get("tbl");
     nm = ("" + Net.netName(d, ni));
@@ -921,7 +949,7 @@ fn stitchSoft(d: Data, st: Data, pa: List, ni: Int, hist: List, pads: List) -> B
     for v in d.get("vias") {
         if (v.get("net") == nm) {
             dv = Geo.dist(pq.get(0), pq.get(1), v.get("x"), v.get("y"));
-            if ((dv < 4.0) and (dv > 0.05)) { cand.add([v.get("x"), v.get("y"), [], true]); }
+            if ((dv < 4.0) and ((dv > 0.05) and alongAxis(ax9, pq.get(0), pq.get(1), v.get("x"), v.get("y")))) { cand.add([v.get("x"), v.get("y"), [], true]); }
         }
     }
     nz0 = 0;
@@ -941,12 +969,13 @@ fn stitchSoft(d: Data, st: Data, pa: List, ni: Int, hist: List, pads: List) -> B
                     if ((kd != 5) and (kd != 6)) { soft = false; } else {
                         tn = "";
                         if (kd == 5) { tn = ("" + d.get("tracks").get(Edit.idx(tg)).get("net")); } else { tn = ("" + d.get("vias").get(Edit.idx(tg)).get("net")); }
-                        if (isFixed(st, d, Net.netIndex(d, tn)) or inAnyZone(d, tn)) { soft = false; }
+                        // another pour net's stub may go when that net stays joined (the count before / after says)
+                        if (isFixed(st, d, Net.netIndex(d, tn)) or (tn == nm)) { soft = false; }
                     }
                 }
                 far = true;
                 for c0 in cand { if (Geo.dist(c0.get(0), c0.get(1), vx, vy) < 0.6) { far = false; } }
-                if (soft and far) { cand.add([vx, vy, vt, false]); }
+                if (soft and (far and alongAxis(ax9, pq.get(0), pq.get(1), vx, vy))) { cand.add([vx, vy, vt, false]); }
                 if (not soft) { nh0++; }
             }
             k++;
@@ -978,7 +1007,7 @@ fn stitchSoft(d: Data, st: Data, pa: List, ni: Int, hist: List, pads: List) -> B
                 for b in rs.get("blockers") {
                     if (b.get(0) != ni) {
                         bn = ("" + Net.netName(d, b.get(0)));
-                        if (isFixed(st, d, b.get(0)) or inAnyZone(d, bn)) { ok = false; }
+                        if (isFixed(st, d, b.get(0))) { ok = false; }
                         tags.add(b.get(1));
                     }
                 }
@@ -1012,11 +1041,21 @@ fn stitchSoft(d: Data, st: Data, pa: List, ni: Int, hist: List, pads: List) -> B
                         n0 = nets.length();
                         while (k < n0) {
                             nb = nets.get(k);
-                            if (not relayNet(d, st, nb, Net.netIndex(d, nb), pads, false, [], 0.0)) {
-                                if (st.get("opts").get("nocascade") != true) {
-                                    cr = relayCascade(d, st, nb, Net.netIndex(d, nb), pads, hist, nets);
-                                    before = (before + cr.get("b"));
-                                    for x in cr.get("nets") { if (not hasName(nets, x)) { nets.add(x); } }
+                            if (inAnyZone(d, nb)) {
+                                // a pour net's stub that went: its pads are stitched again if the fill no longer reaches them
+                                for r9 in openRats(d, st) {
+                                    if (Net.netName(d, r9.get(4)) == nb) {
+                                        stitchPad(d, st, r9.get(5).get(0), r9.get(5).get(1), r9.get(4));
+                                        stitchPad(d, st, r9.get(6).get(0), r9.get(6).get(1), r9.get(4));
+                                    }
+                                }
+                            } else {
+                                if (not relayNet(d, st, nb, Net.netIndex(d, nb), pads, false, [], 0.0)) {
+                                    if (st.get("opts").get("nocascade") != true) {
+                                        cr = relayCascade(d, st, nb, Net.netIndex(d, nb), pads, hist, nets);
+                                        before = (before + cr.get("b"));
+                                        for x in cr.get("nets") { if (not hasName(nets, x)) { nets.add(x); } }
+                                    }
                                 }
                             }
                             k++;
@@ -1035,7 +1074,7 @@ fn stitchSoft(d: Data, st: Data, pa: List, ni: Int, hist: List, pads: List) -> B
 }
 
 // no straight stub: a routed one (on the pad's layer) to the nearest free via site inside the pour, up to 6 mm away
-fn stitchRoute(d: Data, st: Data, q: List, pm: Int, nm: String, ni: Int) -> Bool {
+fn stitchRoute(d: Data, st: Data, q: List, pm: Int, nm: String, ni: Int, ax9: Float) -> Bool {
     oid = st.get("oid");
     tbl = st.get("tbl");
     clr = Drc.lookup(tbl, "c", nm);
@@ -1050,7 +1089,7 @@ fn stitchRoute(d: Data, st: Data, q: List, pm: Int, nm: String, ni: Int) -> Bool
         while (k < 24) {
             vx = (q.get(0) + (r * Geo.cosd((k * 15.0))));
             vy = (q.get(1) + (r * Geo.sind((k * 15.0))));
-            if (zoneAt(d, nm, vx, vy)) {
+            if (zoneAt(d, nm, vx, vy) and alongAxis(ax9, q.get(0), q.get(1), vx, vy)) {
                 if (Obs.free(oid, -1, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) {
                     far = true;
                     for c0 in cand { if (Geo.dist(c0.get(0), c0.get(1), vx, vy) < 0.6) { far = false; } }

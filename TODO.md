@@ -3,8 +3,9 @@
 Scores are from `scripts/run-parallel.sh`; see docs/testing.md. Keep a line with the date and numbers when something changes.
 
 ## Quality (score)
-- [ ] latest 2026-12-05: mean 94.8 (docs/results.md): coldfire 2 open, hackrf-one 2 open (signal fan-out at the big parts); was 91.8 (19 / 14 open)
-- [ ] coldfire / hackrf-one: the last 1-3 connections (pair swapping one channel; diff-pair member in the rip-up); then vias (485 / 735 vs 189 / 380) count
+- [x] 2026-12-05: mean 97.4 (docs/results.md), all four boards fully routed, DRC 0 (was 91.8 with 19 / 14 open)
+- [ ] vias: coldfire 480 / hackrf-one 835 vs 189 / 380 (the bonus counts them below 2x the reference): keep signals off plane layers, more unvia time
+- [ ] run-to-run variance on the big boards (time limits): check a few runs
 - [ ] hand-routed baselines for the four boards (originals from the upstream projects) so the bonus compares with hand routing too
 - [ ] Freerouting baselines (`reference/freerouting`, needs a JDK): `scripts/baseline.py BOARD freerouting SES`
 - [ ] coldfire / hackrf-one: complete without the second pass; fewer vias (WeaveEngine: 189 / 380)

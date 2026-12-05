@@ -38,6 +38,13 @@ the router **options**.
 | `unviaMm` | 10 | mm of copper a removed via may cost |
 | `nounviaRip` | false | via removal never rips other nets |
 | `viaMm` | 8 | a one-layer path at most this many mm longer per via saved is taken instead of one with vias |
+| `negMs`, `negIters` | 60000, 400 | PathFinder negotiation budget |
+| `negPen`, `negHist`, `negGrow` | 6, 2, 0.25 | PathFinder present-congestion penalty, history increment, penalty growth |
+| `variants` | 3 negotiation settings | mode all, connections left open: runs from scratch with these options merged in, the best kept |
+| `novariants`, `varMs` | false, 900000 | no variants; no new variant once this much time has gone |
+| `noregion`, `regionMs`, `regionPour` | false, 90000, false | region rip-up after the rip-up (nets in a band around an open connection, negotiated again) |
+| `nofixHops` | false | no dogleg repair of a blocked hop onto a pad |
+| `noaxis` | false | pour stubs may leave a pad in any direction (default: along an elongated pad's long axis first) |
 | `dbg` | false | rip-up / stitch / open-connection detail in `st.log` |
 
 The bench takes options as `--o key=value` (repeatable), e.g. `build/bench BOARD --mode all --o passes=2 --o nounvia=true`;
