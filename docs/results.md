@@ -1,6 +1,23 @@
 # Results
 
-2026-12-04, `scripts/run-parallel.sh`, mode all, eeda-router (A*, one variant)
+2026-12-05, `scripts/run-parallel.sh -j 2`, mode all, eeda-router (A*, rip-up with pour stitching, via removal, up to 4 passes)
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs
+coldfire          all             89.6    476      478     2      485    8803.1    0      100    519.3
+hackrf-one        all             89.8    951      953     2      735    7161.4    0      100    503.6
+lily58-pro        all             100     311      311     0      50     3767.6    0      100    43.4
+pic-programmer    all             99.7    86       86      0      0      1480      0      100    0.9
+mean score 94.8 over 4 run(s)
+```
+
+* Peak memory: lily ~60 MB, coldfire / hackrf-one ~1 GB (was 1 GB / ~11 GB: a list of the board's records built in a function is a deep
+  copy, and storing it back into the board copied every record for good; `compact()` filters in place). Big boards can run with `-j 2`.
+* coldfire / hackrf-one vary between 1 and 3 open from run to run (the rip-up's time limit); the last ones are dense fan-out at the big
+  QFP / BGA (a signal pair swapping one channel, a diff-pair member).
+* lily58-pro `half`: 85.2 (10 open, kept 99.8, drcNew 0); the original was 85.7 (9 open, drcNew 1): the open ones are walled in by kept hand copper.
+
+Earlier: 2026-12-04, mode all, A* one variant
 
 ```
 board             mode            score   routed   total   open   vias   length    drc    kept   secs   
