@@ -4,7 +4,8 @@ Scores are from `scripts/run-parallel.sh`; see docs/testing.md. Keep a line with
 
 ## Quality (score)
 - [x] 2026-12-05: mean 97.4 (docs/results.md), all four boards fully routed, DRC 0 (was 91.8 with 19 / 14 open)
-- [ ] vias: coldfire 480 / hackrf-one 835 vs 189 / 380 (the bonus counts them below 2x the reference): keep signals off plane layers, more unvia time
+- [x] 2026-12-05: mean 97.7, vias 404 / 605 (stitch merge, polish), part nudge for what stays open
+- [ ] vias: coldfire 404 vs 189 (counts below 378): pour stubs that do not end at a pad centre / shared vias; signal vias from the A* layer direction preference
 - [ ] run-to-run variance on the big boards (time limits): check a few runs
 - [ ] hand-routed baselines for the four boards (originals from the upstream projects) so the bonus compares with hand routing too
 - [ ] Freerouting baselines (`reference/freerouting`, needs a JDK): `scripts/baseline.py BOARD freerouting SES`

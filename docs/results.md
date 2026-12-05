@@ -1,5 +1,28 @@
 # Results
 
+2026-12-05 (evening), `scripts/run-parallel.sh -j 2`, mode all: every board fully routed, DRC clean
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs
+coldfire          all             95      478      478     0      404    7634.2    0      100    512
+hackrf-one        all             96.2    953      953     0      605    7191.6    0      100    696.6
+lily58-pro        all             100     311      311     0      48     3776.8    0      100    104.3
+pic-programmer    all             99.7    86       86      0      0      1480      0      100    1.5
+mean score 97.7 over 4 run(s)
+```
+
+* Vias 480 / 835 -> 404 / 605. Stitch via merging on the result kept (a pour pad's stub goes to another via or through-hole pad of its net
+  within 5 mm, its own via goes: 37 on coldfire, ~185 on hackrf-one), then `polish`: 300 s more via removal sweeps on the result kept, with
+  the pours checked every 6 removals. hackrf-one is now under twice its reference (380) and earns part of the via bonus; coldfire needs
+  < 378 for any.
+* Both run once on the result kept: in every routing pass they cost the time the variants need, and the merged stubs sit on the top layer
+  in the way of later passes (hackrf-one then ended 1 open).
+* Part nudge (mode all, on the result kept, only while something is open): an unlocked part near an open connection moves up to
+  max(5 mm, board / 10); locked parts never. With forced opens (`negMs=6000 negIters=150 novariants`) on coldfire it kept C114 by 0.5 mm
+  (8 -> 7 open); the bench boards complete without it.
+* What is left on coldfire: of 169 pour vias, 38 have stubs that do not end at a pad centre, 36 carry several stubs, 28 have no other via
+  in reach, 26 are blocked; ~240 signal vias, many from the core A*'s per-layer direction preference (a via costs 8 grid steps).
+
 2026-12-05 (later), `scripts/run-parallel.sh -j 2`, mode all: every board fully routed, DRC clean
 
 ```
