@@ -2078,8 +2078,9 @@ fn unvia(d: Data, st: Data) -> Int {
     }
     saved = 0;
     tried = 0;
-    lim = 300000.0;
+    lim = 60000.0;
     if (not empty(st.get("opts").get("unviaMs"))) { lim = st.get("opts").get("unviaMs"); }
+    if (not empty(st.get("uvLim"))) { if (st.get("uvLim") > 0.0) { lim = st.get("uvLim"); } }
     perMm = 10.0;
     if (not empty(st.get("opts").get("unviaMm"))) { perMm = st.get("opts").get("unviaMm"); }
     // with pours, the copper moved can cut a pour: every few removals the fill is checked against the start and the group undone if worse
@@ -2296,7 +2297,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
             // sweeps over the vias while one saves some and the time lasts (unviaMs counts from the first)
             st.set("uvT0", Host.ticks());
             uvSw = 0;
-            while ((uvSw < 4) and (unvia(d, st) > 0)) { uvSw++; }
+            while ((uvSw < 2) and (unvia(d, st) > 0)) { uvSw++; }
         }
         drcLog(d, st, "after unvia");
         if (st.get("opts").get("notaper") != true) { taper(d, st); }
@@ -3321,7 +3322,35 @@ fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
         st.set("vias", d.get("vias").length());
     }
     st.set("log", lg);
+    polish(d, st, opts, vt0);
     return st;
+}
+
+// on the result kept: more via removal sweeps (polishMs, default 300 s, and no later than 25 min from the start), then stitch merging
+fn polish(d: Data, st: Data, opts: Data, vt0: Float) {
+    if ((opts.get("nounvia") == true) or (opts.get("nopolish") == true)) { return 0; }
+    lim = opts.get("polishMs");
+    if (empty(lim)) { lim = 300000.0; }
+    lim = Math.min(lim, (1500000.0 - (Host.ticks() - vt0)));
+    if (lim < 10000.0) { return 0; }
+    t0 = Host.ticks();
+    Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+    st.set("uvT0", t0);
+    st.set("uvLim", lim);
+    n = 0;
+    pSw = 0;
+    while ((pSw < 5) and ((Host.ticks() - t0) < lim)) {
+        k = unvia(d, st);
+        n = (n + k);
+        pSw++;
+        if (k == 0) { pSw = 5; }
+    }
+    st.set("uvLim", -1.0);
+    if ((not empty(d.get("zones"))) and (opts.get("nomerge") != true)) { mergeStitch(d, st); }
+    sync(d);
+    if (not empty(d.get("zones"))) { Zones.fillAll(d); sync(d); }
+    st.set("vias", d.get("vias").length());
+    st.get("log").add(J(["polish: ", n, " vias removed, ms ", (Host.ticks() - t0)]));
 }
 
 // length plus a via counted as 8 mm

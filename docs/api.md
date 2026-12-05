@@ -34,7 +34,8 @@ the router **options**.
 | `nocascade` | false | a net ripped by the rip-up that cannot be routed again does not rip what is in its way in turn |
 | `stitchMm` | 6 | how far from a cut-off pour pad a via site for its stub may be |
 | `nounvia` | false | skip the via removal pass |
-| `unviaMs` | 300000 | time for the via removal pass (up to 5 sweeps over the vias while one saves some) |
+| `unviaMs` | 60000 | time for the via removal pass in each routing pass (up to 3 sweeps while one saves some) |
+| `nopolish`, `polishMs` | false, 300000 | mode all: on the result kept, more via removal sweeps (no later than 25 min from the start), then stitch merging |
 | `unviaMm` | 10 | mm of copper a removed via may cost |
 | `nounviaRip` | false | via removal never rips other nets |
 | `nounvNeg` | false | via removal does not negotiate ripped nets that will not go back one by one |
