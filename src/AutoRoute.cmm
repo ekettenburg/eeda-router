@@ -2521,6 +2521,9 @@ fn negBegin(d: Data, st: Data) {
         clr = Drc.lookup(tbl, "c", nm);
         viaD = Drc.lookup(tbl, "v", nm);
         pitch = Math.max(0.1, Math.min(0.4, ((w + clr) / 2.0)));
+        // the search prices a via at 8 grid steps: a coarser grid makes vias dearer next to the copper they save
+        pk = st.get("opts").get("negPitchK");
+        if (not empty(pk)) { pitch = (pitch * pk); }
         for x in [c.get("ni"), clr, (w / 2.0), (viaD / 2.0), clr, c.get("ax"), c.get("ay"), c.get("am"), c.get("bx"), c.get("by"), c.get("bm"), 16.0, pitch] { conns.add(x); }
     }
     hist = [];
