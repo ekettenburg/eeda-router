@@ -1558,6 +1558,261 @@ fn relayNet(d: Data, st: Data, nm: String, ni: Int, pads: List, flat: Bool, ripp
     return false;
 }
 
+// ---- part nudge ----------------------------------------------------------------------------------------------------------------
+// For what is still open: an unlocked part near the connection is moved (8 directions, up to max(5 mm, a tenth of the board), option
+// nudgeMm), its nets and whatever lies where it lands are routed again. Kept only when fewer connections are open, the courtyard
+// meets no other part's on its side, the part stays on the board and the design rule check finds no more than before.
+fn nudgeLimit(d: Data, st: Data) -> Float {
+    o = st.get("opts").get("nudgeMm");
+    if (not empty(o)) { return o; }
+    bb = Doc.boardBox(d);
+    return Math.max(5.0, (0.1 * Math.max((bb.get(2) - bb.get(0)), (bb.get(3) - bb.get(1)))));
+}
+
+// world courtyard box of part pi moved by (dx, dy)
+fn partBox(d: Data, pi: Int, dx: Float, dy: Float) -> List {
+    p = d.get("parts").get(pi);
+    fp = Doc.libFp(d, p);
+    bb = fp.get("bbox");
+    if (empty(bb)) {
+        x0 = 1000000.0; y0 = 1000000.0; x1 = -1000000.0; y1 = -1000000.0;
+        for pad in fp.get("pads") {
+            q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+            r = (Math.max(pad.get("w"), pad.get("h")) / 2.0);
+            x0 = Math.min(x0, (q.get(0) - r)); x1 = Math.max(x1, (q.get(0) + r));
+            y0 = Math.min(y0, (q.get(1) - r)); y1 = Math.max(y1, (q.get(1) + r));
+        }
+        return [(x0 + dx), (y0 + dy), (x1 + dx), (y1 + dy)];
+    }
+    c1 = Geo.fpPt(p, bb.get(0), bb.get(1));
+    c2 = Geo.fpPt(p, bb.get(2), bb.get(3));
+    return [(Math.min(c1.get(0), c2.get(0)) + dx), (Math.min(c1.get(1), c2.get(1)) + dy), (Math.max(c1.get(0), c2.get(0)) + dx), (Math.max(c1.get(1), c2.get(1)) + dy)];
+}
+
+fn boxOverlap(a: List, b: List) -> Float {
+    w = (Math.min(a.get(2), b.get(2)) - Math.max(a.get(0), b.get(0)));
+    h = (Math.min(a.get(3), b.get(3)) - Math.max(a.get(1), b.get(1)));
+    if ((w <= 0.0) or (h <= 0.0)) { return 0.0; }
+    return (w * h);
+}
+
+fn hasTht(d: Data, pi: Int) -> Bool {
+    fp = Doc.libFp(d, d.get("parts").get(pi));
+    for pad in fp.get("pads") { if (pad.get("type") != "smd") { return true; } }
+    return false;
+}
+
+// may part pj sit (dx, dy) away: on the board, and its courtyard over no other part's (on its side, or any with through holes) more than now
+fn nudgeOK(d: Data, pj: Int, dx: Float, dy: Float, bbB: List) -> Bool {
+    a0 = partBox(d, pj, 0.0, 0.0);
+    a1 = partBox(d, pj, dx, dy);
+    if ((a1.get(0) < bbB.get(0)) or ((a1.get(1) < bbB.get(1)) or ((a1.get(2) > bbB.get(2)) or (a1.get(3) > bbB.get(3))))) { return false; }
+    p = d.get("parts").get(pj);
+    th = hasTht(d, pj);
+    k = 0;
+    for q in d.get("parts") {
+        if ((k != pj) and (q.get("placed") == true)) {
+            same = (q.get("bside") == p.get("bside"));
+            if (not same) { same = (th or hasTht(d, k)); }
+            if (same) {
+                b = partBox(d, k, 0.0, 0.0);
+                if (boxOverlap(a1, b) > (boxOverlap(a0, b) + 0.0001)) { return false; }
+            }
+        }
+        k++;
+    }
+    return true;
+}
+
+fn drcCount(d: Data, st: Data) -> Int {
+    Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+    return Drc.check(d, st.get("oid"), st.get("tbl")).length();
+}
+
+fn nudgePass(d: Data, st: Data) {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    t0 = Host.ticks();
+    lim = st.get("opts").get("nudgeMs");
+    if (empty(lim)) { lim = 180000.0; }
+    mm = nudgeLimit(d, st);
+    bbB = Doc.boardBox(d);
+    tried = 0;
+    moved = [];
+    if (not empty(d.get("zones"))) { Zones.fillAll(d); sync(d); }
+    for r in openRats(d, st) {
+        nm = ("" + Net.netName(d, r.get(4)));
+        pads = Rats.padList(d);
+        still = false;
+        for r0 in Rats.compute(d) { if (sameConnR(r0, r)) { still = true; } }
+        if (still and ((Host.ticks() - t0) < lim)) {
+            // the unlocked parts near the connection, nearest first (at most 6)
+            cand = [];
+            pi = 0;
+            for p in d.get("parts") {
+                if ((p.get("placed") == true) and ((p.get("locked") != true) and (not partFixed(d, st, pi)))) {
+                    dd = Geo.ptSeg(p.get("bx"), p.get("by"), r.get(0), r.get(1), r.get(2), r.get(3));
+                    if ((pi == r.get(5).get(0)) or (pi == r.get(6).get(0))) { dd = Math.min(dd, 1.0); }
+                    if (dd < 4.0) { cand.add([dd, pi]); }
+                }
+                pi++;
+            }
+            srt = [];
+            while ((srt.length() < Math.min(6, cand.length()))) {
+                bi = -1;
+                bd = 1000000.0;
+                k = 0;
+                for cc in cand { if ((cc.get(0) < bd) and (not hasInt(srt, cc.get(1)))) { bd = cc.get(0); bi = cc.get(1); } k++; }
+                srt.add(bi);
+            }
+            done = false;
+            for pj in srt {
+                for dist in [0.5, 1.0, 2.0, 3.5, 5.0, mm] {
+                    if ((dist <= mm) and (not done)) {
+                        k = 0;
+                        while ((k < 8) and (not done)) {
+                            dx = (dist * Geo.cosd((k * 45.0)));
+                            dy = (dist * Geo.sind((k * 45.0)));
+                            if (((Host.ticks() - t0) < lim) and nudgeOK(d, pj, dx, dy, bbB)) {
+                                tried++;
+                                if (nudgeTry(d, st, pj, dx, dy, nm)) { done = true; moved.add(J([d.get("parts").get(pj).get("ref"), " by ", Mx.fmt(dist, 2), " mm"])); }
+                            }
+                            k++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Drc.buildObs(d, oid, tbl);
+    st.get("log").add(J(["part nudge: ", tried, " tried, moved ", Json.encode(moved), ", ", openRats(d, st).length(), " open, ms ", (Host.ticks() - t0)]));
+}
+
+// a part with a pad on hand-routed (fixed) copper stays where it is
+fn partFixed(d: Data, st: Data, pi: Int) -> Bool {
+    fx = fixedOf(st);
+    if (fx.length() == 0) { return false; }
+    fp = Doc.libFp(d, d.get("parts").get(pi));
+    for pad in fp.get("pads") {
+        ni = Net.padNet(d, pi, pad.get("num"));
+        if (ni >= 0) { if (hasName(fx, ("" + Net.netName(d, ni)))) { return true; } }
+    }
+    return false;
+}
+
+fn nudgeTry(d: Data, st: Data, pj: Int, dx: Float, dy: Float, onm: String) -> Bool {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    p = d.get("parts").get(pj);
+    before = Rats.compute(d).length();
+    drc0 = drcCount(d, st);
+    snapshot(d, "ndSnap");
+    ox = p.get("bx");
+    oy = p.get("by");
+    // nets to route again: the part's own, the open one, and every net with copper where the part lands (1 mm round its courtyard)
+    nb = partBox(d, pj, dx, dy);
+    nb = [(nb.get(0) - 1.0), (nb.get(1) - 1.0), (nb.get(2) + 1.0), (nb.get(3) + 1.0)];
+    nets = [onm];
+    fp = Doc.libFp(d, p);
+    for pad in fp.get("pads") {
+        ni = Net.padNet(d, pj, pad.get("num"));
+        if (ni >= 0) { x = ("" + Net.netName(d, ni)); if ((x != "") and (not hasName(nets, x))) { nets.add(x); } }
+    }
+    for t in d.get("tracks") {
+        x = ("" + t.get("net"));
+        if (not hasName(nets, x)) {
+            if (Geo.segSeg(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"), nb.get(0), nb.get(1), nb.get(2), nb.get(1)) < 0.001) { nets.add(x); }
+            else { if (inBox2(t.get("x1"), t.get("y1"), nb) or (inBox2(t.get("x2"), t.get("y2"), nb) or segCrossBox(t, nb))) { nets.add(x); } }
+        }
+    }
+    for v in d.get("vias") { x = ("" + v.get("net")); if ((not hasName(nets, x)) and inBox2(v.get("x"), v.get("y"), nb)) { nets.add(x); } }
+    for x in nets { if (isFixed(st, d, Net.netIndex(d, x))) { return false; } }
+    p.set("bx", (ox + dx));
+    p.set("by", (oy + dy));
+    for x in nets { ripNet(d, x); }
+    sync(d);
+    if (not empty(d.get("zones"))) { Zones.fillAll(d); sync(d); }
+    Drc.buildObs(d, oid, tbl);
+    if (not empty(d.get("zones"))) { fanout(d, oid, tbl); }
+    pads = Rats.padList(d);
+    sig = [];
+    for x in nets { if (not inAnyZone(d, x)) { sig.add(x); } }
+    // the open net first, then the rest negotiated together, what is left routed one by one
+    negNets(d, st, sig, pads);
+    for x in sig { relayNet(d, st, x, Net.netIndex(d, x), pads, false, [], 0.0); }
+    sync(d);
+    if (not empty(d.get("zones"))) {
+        Zones.fillAll(d);
+        sync(d);
+        Drc.buildObs(d, oid, tbl);
+        for r9 in Rats.compute(d) {
+            if (inAnyZone(d, ("" + Net.netName(d, r9.get(4))))) {
+                stitchPad(d, st, r9.get(5).get(0), r9.get(5).get(1), r9.get(4));
+                stitchPad(d, st, r9.get(6).get(0), r9.get(6).get(1), r9.get(4));
+            }
+        }
+        Zones.fillAll(d);
+        sync(d);
+    }
+    after = Rats.compute(d).length();
+    drc1 = drcCount(d, st);
+    if (st.get("opts").get("dbg") == true) { st.get("log").add(J(["nudge ", p.get("ref"), " ", Mx.fmt(dx, 2), ",", Mx.fmt(dy, 2), " nets ", nets.length(), " open ", before, "->", after, " drc ", drc0, "->", drc1])); }
+    if ((after < before) and (drc1 <= drc0)) { return true; }
+    p.set("bx", ox);
+    p.set("by", oy);
+    restore(d, "ndSnap");
+    sync(d);
+    if (not empty(d.get("zones"))) { Zones.fillAll(d); sync(d); }
+    Drc.buildObs(d, oid, tbl);
+    return false;
+}
+
+fn inBox2(x: Float, y: Float, b: List) -> Bool {
+    return ((x >= b.get(0)) and ((x <= b.get(2)) and ((y >= b.get(1)) and (y <= b.get(3)))));
+}
+
+// does track t cross box b (any of the four sides)?
+fn segCrossBox(t: Data, b: List) -> Bool {
+    x1 = t.get("x1"); y1 = t.get("y1"); x2 = t.get("x2"); y2 = t.get("y2");
+    if (Geo.segSeg(x1, y1, x2, y2, b.get(0), b.get(1), b.get(2), b.get(1)) < 0.001) { return true; }
+    if (Geo.segSeg(x1, y1, x2, y2, b.get(2), b.get(1), b.get(2), b.get(3)) < 0.001) { return true; }
+    if (Geo.segSeg(x1, y1, x2, y2, b.get(0), b.get(3), b.get(2), b.get(3)) < 0.001) { return true; }
+    return (Geo.segSeg(x1, y1, x2, y2, b.get(0), b.get(1), b.get(0), b.get(3)) < 0.001);
+}
+
+// the open connections of these nets negotiated together (PathFinder) around the rest of the board; valid routes committed
+fn negNets(d: Data, st: Data, nets: List, pads: List) {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    q = [];
+    conns = [];
+    for nb in nets {
+        for r0 in netRats(d, nb, Net.netIndex(d, nb), pads) {
+            c2 = mkConn(d, tbl, r0);
+            q.add(c2);
+            w = Drc.widthForConn(d, tbl, c2);
+            clr = Drc.lookup(tbl, "c", nb);
+            viaD = Drc.lookup(tbl, "v", nb);
+            pitch = Math.max(0.1, Math.min(0.4, ((w + clr) / 2.0)));
+            for x in [c2.get("ni"), clr, (w / 2.0), (viaD / 2.0), clr, c2.get("ax"), c2.get("ay"), c2.get("am"), c2.get("bx"), c2.get("by"), c2.get("bm"), 16.0, pitch] { conns.add(x); }
+        }
+    }
+    if (q.length() == 0) { return 0; }
+    hist0 = [];
+    k = 0;
+    while (k < d.get("nets").length()) { hist0.add(0.0); k++; }
+    h = Obs.negCreate(oid, d.get("layers"), conns, hist0, [6.0, 2.0, 150, 4000, 0.25, 500000]);
+    while (Obs.negStep(h, 400.0).get(0) != 1) { }
+    res = Route.negFinish(h);
+    Obs.negFree(h);
+    i = 0;
+    for c2 in q {
+        rf = validFix(d, st, c2, res.get(i));
+        if (not empty(rf.get("segs"))) { commit(d, st, c2, rf); }
+        i++;
+    }
+}
+
 // Region rip-up for what the rip-up leaves open: every signal net with copper in a window around the open connection is taken out whole,
 // the open connection is routed first and the nets after it (shortest first). Kept when fewer connections are open; windows grow.
 fn regionPass(d: Data, st: Data, pads: List) {
@@ -2479,6 +2734,7 @@ fn ripup(d: Data, st: Data) {
     Drc.buildObs(d, oid, tbl);
     st.get("log").add(J(["rip-up: ", iter, " step(s), ", accepted, " accepted, ", bestOpen, " open, ms ", (Host.ticks() - t0)]));
     if ((bestOpen > 0) and (st.get("opts").get("noregion") != true)) { regionPass(d, st, pads); }
+    if ((openRats(d, st).length() > 0) and (st.get("opts").get("nonudge") != true)) { nudgePass(d, st); }
     st.set("failed", []);
     seen = {};
     for r in openRats(d, st) {

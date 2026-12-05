@@ -43,6 +43,7 @@ the router **options**.
 | `variants` | 3 negotiation settings | mode all, connections left open: runs from scratch with these options merged in, the best kept |
 | `novariants`, `varMs` | false, 900000 | no variants; no new variant once this much time has gone |
 | `noregion`, `regionMs`, `regionPour` | false, 90000, false | region rip-up after the rip-up (nets in a band around an open connection, negotiated again) |
+| `nonudge`, `nudgeMm`, `nudgeMs` | false, max(5 mm, board/10), 180000 | part nudge for what is still open: an unlocked part near the connection moves up to `nudgeMm` (8 directions), its nets and those where it lands are routed again; kept only when fewer are open, courtyards stay clear, the part stays on the board and DRC finds no more. Locked parts never move |
 | `nofixHops` | false | no dogleg repair of a blocked hop onto a pad |
 | `noaxis` | false | pour stubs may leave a pad in any direction (default: along an elongated pad's long axis first) |
 | `dbg` | false | rip-up / stitch / open-connection detail in `st.log` |
