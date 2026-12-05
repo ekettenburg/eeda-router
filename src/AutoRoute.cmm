@@ -2997,7 +2997,6 @@ fn ripup(d: Data, st: Data) {
     Drc.buildObs(d, oid, tbl);
     st.get("log").add(J(["rip-up: ", iter, " step(s), ", accepted, " accepted, ", bestOpen, " open, ms ", (Host.ticks() - t0)]));
     if ((bestOpen > 0) and (st.get("opts").get("noregion") != true)) { regionPass(d, st, pads); }
-    if ((openRats(d, st).length() > 0) and (st.get("opts").get("nonudge") != true)) { nudgePass(d, st); }
     st.set("failed", []);
     seen = {};
     for r in openRats(d, st) {
@@ -3322,6 +3321,12 @@ fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
         st.set("vias", d.get("vias").length());
     }
     st.set("log", lg);
+    // the last resort for what is still open: parts moved (once, on the result kept)
+    if ((Rats.compute(d).length() > 0) and (opts.get("nonudge") != true)) {
+        Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+        nudgePass(d, st);
+        st.set("vias", d.get("vias").length());
+    }
     polish(d, st, opts, vt0);
     return st;
 }
