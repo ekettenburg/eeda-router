@@ -2303,7 +2303,6 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         if (st.get("opts").get("notaper") != true) { taper(d, st); }
         drcLog(d, st, "after taper");
         if (zf) { finPours(d, st, nf0); }
-        if (zf and (st.get("opts").get("nomerge") != true)) { mergeStitch(d, st); }
         st.set("done", true);
         sync(d);
         return 1.0;
@@ -3333,11 +3332,11 @@ fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
 
 // on the result kept: more via removal sweeps (polishMs, default 300 s, and no later than 25 min from the start), then stitch merging
 fn polish(d: Data, st: Data, opts: Data, vt0: Float) {
-    if ((opts.get("nounvia") == true) or (opts.get("nopolish") == true)) { return 0; }
+    if (opts.get("nopolish") == true) { return 0; }
     lim = opts.get("polishMs");
+    if (opts.get("nounvia") == true) { lim = 0.0; }
     if (empty(lim)) { lim = 300000.0; }
     lim = Math.min(lim, (1500000.0 - (Host.ticks() - vt0)));
-    if (lim < 10000.0) { return 0; }
     t0 = Host.ticks();
     Drc.buildObs(d, st.get("oid"), st.get("tbl"));
     st.set("uvT0", t0);

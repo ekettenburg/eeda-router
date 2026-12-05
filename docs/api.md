@@ -39,7 +39,7 @@ the router **options**.
 | `unviaMm` | 10 | mm of copper a removed via may cost |
 | `nounviaRip` | false | via removal never rips other nets |
 | `nounvNeg` | false | via removal does not negotiate ripped nets that will not go back one by one |
-| `nomerge`, `mergeMm` | false, 5 | stitch via merging at the end: a pour-net via with one stub from one pad goes when the pad reaches another via or through-hole pad of its net within `mergeMm` (straight or one bend); groups of 8 are undone if the fill leaves more open or DRC finds more |
+| `nomerge`, `mergeMm` | false, 5 | mode all, on the result kept (after polish): stitch via merging: a pour-net via with one stub from one pad goes when the pad reaches another via or through-hole pad of its net within `mergeMm` (straight or one bend); groups of 8 are undone if the fill leaves more open or DRC finds more |
 | `viaMm` | 8 | a one-layer path at most this many mm longer per via saved is taken instead of one with vias |
 | `negMs`, `negIters` | 60000, 400 | PathFinder negotiation budget |
 | `negPen`, `negHist`, `negGrow` | 6, 2, 0.25 | PathFinder present-congestion penalty, history increment, penalty growth |
