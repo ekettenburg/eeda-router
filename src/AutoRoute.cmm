@@ -2214,12 +2214,170 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         if (st.get("opts").get("notaper") != true) { taper(d, st); }
         drcLog(d, st, "after taper");
         if (zf) { finPours(d, st, nf0); }
+        if (zf and (st.get("opts").get("nomerge") != true)) { mergeStitch(d, st); }
         st.set("done", true);
         sync(d);
         return 1.0;
     }
     st.set("liveMsg", J(["routing ", st.get("i"), " of ", n]));
     return (st.get("i") / Math.max(n, 1));
+}
+
+// Stitch via merging: a pour-net via that only carries one stub from one pad is dropped when the pad can reach another via of its net,
+// or a through-hole pad of it, by a straight stub on the pad's layer (at most mergeMm, default 3 mm). Done in groups; a group is undone
+// when the fill then leaves more open or the design rule check finds more.
+fn mergeStitch(d: Data, st: Data) -> Int {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    t0 = Host.ticks();
+    mm = st.get("opts").get("mergeMm");
+    if (empty(mm)) { mm = 3.0; }
+    fx = fixedOf(st);
+    Zones.fillAll(d);
+    sync(d);
+    Drc.buildObs(d, oid, tbl);
+    open0 = Rats.compute(d).length();
+    drc0 = Drc.check(d, oid, tbl).length();
+    pads = Rats.padList(d);
+    // the candidates: (via x, y, net) of pour-net vias with a single stub that ends on a pad of the net
+    todo = [];
+    for v in d.get("vias") {
+        nm = ("" + v.get("net"));
+        if (inAnyZone(d, nm) and (not hasName(fx, nm))) { todo.add([v.get("x"), v.get("y"), nm]); }
+    }
+    saved = 0;
+    grp = 0;
+    snapshot(d, "mgSnap");
+    gsaved = 0;
+    for tv in todo {
+        if ((Host.ticks() - t0) < 60000.0) {
+            if (mergeOne(d, st, tv, pads, mm)) { gsaved++; grp++; }
+            if (grp >= 8) {
+                r = mergeCheck(d, st, open0, drc0, gsaved);
+                saved = (saved + r);
+                grp = 0;
+                gsaved = 0;
+                snapshot(d, "mgSnap");
+            }
+        }
+    }
+    if (grp > 0) { saved = (saved + mergeCheck(d, st, open0, drc0, gsaved)); }
+    Zones.fillAll(d);
+    sync(d);
+    Drc.buildObs(d, oid, tbl);
+    st.set("vias", d.get("vias").length());
+    st.get("log").add(J(["stitch merge: ", todo.length(), " pour vias, ", saved, " removed, ms ", (Host.ticks() - t0)]));
+    return saved;
+}
+
+// keep the group when the fill leaves no more open and DRC finds no more, else back to the snapshot; returns the vias kept removed
+fn mergeCheck(d: Data, st: Data, open0: Int, drc0: Int, n: Int) -> Int {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    Zones.fillAll(d);
+    sync(d);
+    Drc.buildObs(d, oid, tbl);
+    o1 = Rats.compute(d).length();
+    d1 = Drc.check(d, oid, tbl).length();
+    if (st.get("opts").get("dbg") == true) { st.get("log").add(J(["merge group ", n, " open ", open0, "->", o1, " drc ", drc0, "->", d1])); }
+    if ((o1 <= open0) and (d1 <= drc0)) { return n; }
+    restore(d, "mgSnap");
+    sync(d);
+    Zones.fillAll(d);
+    sync(d);
+    Drc.buildObs(d, oid, tbl);
+    return 0;
+}
+
+fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    nm = tv.get(2);
+    ni = Net.netIndex(d, nm);
+    vi = -1;
+    k = 0;
+    for v in d.get("vias") { if ((vi < 0) and ((v.get("net") == nm) and (Geo.dist(v.get("x"), v.get("y"), tv.get(0), tv.get(1)) < 0.001))) { vi = k; } k++; }
+    if (vi < 0) { return false; }
+    vx = tv.get(0);
+    vy = tv.get(1);
+    // exactly one track at the via
+    ti = -1;
+    nt = 0;
+    k = 0;
+    for t in d.get("tracks") {
+        if (t.get("net") == nm) {
+            if ((Geo.dist(t.get("x1"), t.get("y1"), vx, vy) < 0.02) or (Geo.dist(t.get("x2"), t.get("y2"), vx, vy) < 0.02)) { ti = k; nt++; }
+        }
+        k++;
+    }
+    if (nt != 1) { return false; }
+    t = d.get("tracks").get(ti);
+    ex = t.get("x1");
+    ey = t.get("y1");
+    if (Geo.dist(ex, ey, vx, vy) < 0.02) { ex = t.get("x2"); ey = t.get("y2"); }
+    ly = Colors.layerIndex(t.get("layer"));
+    // the far end is on a pad of the net (its centre)
+    pd0 = -1;
+    k = 0;
+    for pd in pads { if ((pd0 < 0) and ((pd.get(7) == ni) and (Geo.dist(pd.get(2), pd.get(3), ex, ey) < 0.02))) { pd0 = k; } k++; }
+    if (pd0 < 0) { return false; }
+    // nothing else of the net on the pad end (a pad with routing of its own is left alone)
+    nt = 0;
+    for t2 in d.get("tracks") {
+        if (t2.get("net") == nm) {
+            if ((Geo.dist(t2.get("x1"), t2.get("y1"), ex, ey) < 0.02) or (Geo.dist(t2.get("x2"), t2.get("y2"), ex, ey) < 0.02)) { nt++; }
+        }
+    }
+    if (nt != 1) { return false; }
+    // targets: other vias of the net, through-hole pads of the net, nearest first
+    tg = [];
+    k = 0;
+    for v in d.get("vias") {
+        if ((k != vi) and (v.get("net") == nm)) {
+            dd = Geo.dist(ex, ey, v.get("x"), v.get("y"));
+            if (dd <= mm) { tg.add([dd, v.get("x"), v.get("y")]); }
+        }
+        k++;
+    }
+    k = 0;
+    for pd in pads {
+        if ((k != pd0) and ((pd.get(7) == ni) and (pd.get(6) == "*.Cu"))) {
+            dd = Geo.dist(ex, ey, pd.get(2), pd.get(3));
+            if (dd <= mm) { tg.add([dd, pd.get(2), pd.get(3)]); }
+        }
+        k++;
+    }
+    if (tg.length() == 0) { return false; }
+    w = t.get("w");
+    clr = Drc.lookup(tbl, "c", nm);
+    // take the via and the stub out of the obstacle store, then look for a free straight stub
+    keepV = [];
+    k = 0;
+    for v in d.get("vias") { keepV.add((k != vi)); k++; }
+    keepT = [];
+    k = 0;
+    for t3 in d.get("tracks") { keepT.add((k != ti)); k++; }
+    used = false;
+    while ((not used) and (tg.length() > 0)) {
+        bi = 0;
+        k = 0;
+        for c in tg { if (c.get(0) < tg.get(bi).get(0)) { bi = k; } k++; }
+        c = tg.get(bi);
+        if (Obs.free(oid, ly, ni, ex, ey, c.get(1), c.get(2), (w / 2.0), clr, 0)) {
+            compact(d, "vias", keepV);
+            compact(d, "tracks", keepT);
+            addTracks(d, oid, tbl, ly, [ex, ey, c.get(1), c.get(2)], nm, ni, w, clr);
+            sync(d);
+            Drc.buildObs(d, oid, tbl);
+            used = true;
+        } else {
+            tg2 = [];
+            k = 0;
+            for c2 in tg { if (k != bi) { tg2.add(c2); } k++; }
+            tg = tg2;
+        }
+    }
+    return used;
 }
 
 // after the last passes: pads the new fill no longer reaches get a stub and a via again; if that leaves more open than before them, they are undone
