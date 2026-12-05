@@ -2082,6 +2082,12 @@ fn unvia(d: Data, st: Data) -> Int {
     if (not empty(st.get("opts").get("unviaMs"))) { lim = st.get("opts").get("unviaMs"); }
     perMm = 10.0;
     if (not empty(st.get("opts").get("unviaMm"))) { perMm = st.get("opts").get("unviaMm"); }
+    // with pours, the copper moved can cut a pour: every few removals the fill is checked against the start and the group undone if worse
+    zf = ((not empty(d.get("zones"))) and (st.get("opts").get("nounvPour") != true));
+    zOpen0 = 0;
+    grp = 0;
+    gSaved = 0;
+    if (zf) { Zones.fillAll(d); sync(d); zOpen0 = Rats.compute(d).length(); Drc.buildObs(d, oid, tbl); snapshot(d, "uvGrp"); }
     for tv in todo {
         sweep();
         vi = -1;
@@ -2124,17 +2130,43 @@ fn unvia(d: Data, st: Data) -> Int {
             if (st.get("opts").get("dbg") == true) { st.get("log").add(J(["unvia ", nm, " ok ", ok, " vias ", nvAll0, "->", nvAll1, " len ", lenAll0, "->", lenAll1, " ripped ", Json.encode(ripped), " ms ", (Host.ticks() - t0)])); }
             if (ok and ((open1 <= open0) and ((nvAll1 < nvAll0) and ((lenAll1 - lenAll0) <= (perMm * (nvAll0 - nvAll1)))))) {
                 saved = (saved + (nvAll0 - nvAll1));
+                gSaved = (gSaved + (nvAll0 - nvAll1));
+                grp++;
+                if (zf and (grp >= 6)) { saved = (saved - uvPourCheck(d, st, zOpen0, gSaved)); grp = 0; gSaved = 0; }
             } else {
                 // the next try rebuilds the obstacle store after its own rip; the last one is rebuilt below
                 restore(d, snap);
             }
         }
     }
+    if (zf and (grp > 0)) { saved = (saved - uvPourCheck(d, st, zOpen0, gSaved)); }
     sync(d);
     Drc.buildObs(d, oid, tbl);
     st.set("vias", d.get("vias").length());
     st.get("log").add(J(["unvia: ", tried, " via(s) tried, ", saved, " removed, ms ", (Host.ticks() - t0)]));
     return saved;
+}
+
+// the group of via removals since the last check: kept when the fill leaves no more open than at the start (returns 0), else undone
+// (returns the vias the group had saved). A new group snapshot is taken either way.
+fn uvPourCheck(d: Data, st: Data, open0: Int, n: Int) -> Int {
+    tbl = st.get("tbl");
+    oid = st.get("oid");
+    Zones.fillAll(d);
+    sync(d);
+    o1 = Rats.compute(d).length();
+    back = 0;
+    if (o1 > open0) {
+        restore(d, "uvGrp");
+        sync(d);
+        Zones.fillAll(d);
+        sync(d);
+        back = n;
+    }
+    if (st.get("opts").get("dbg") == true) { st.get("log").add(J(["unvia group ", n, " open ", open0, "->", o1, " undone ", back])); }
+    Drc.buildObs(d, oid, tbl);
+    snapshot(d, "uvGrp");
+    return back;
 }
 
 // the open connections a router phase works on: with latePlane, the pour nets' are left to the join that follows (stitchPad), as in WeaveEngine
