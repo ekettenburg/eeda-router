@@ -1716,34 +1716,67 @@ fn nudgeTry(d: Data, st: Data, pj: Int, dx: Float, dy: Float, onm: String) -> Bo
     snapshot(d, "ndSnap");
     ox = p.get("bx");
     oy = p.get("by");
-    // nets to route again: the part's own, the open one, and every net with copper where the part lands (1 mm round its courtyard)
-    nb = partBox(d, pj, dx, dy);
-    nb = [(nb.get(0) - 1.0), (nb.get(1) - 1.0), (nb.get(2) + 1.0), (nb.get(3) + 1.0)];
-    nets = [onm];
+    // signal nets to route again: the part's own, the open one, and those with copper too close to the moved pads (the pad's circle,
+    // on its layer; through-hole pads on all). Pour nets are not ripped whole: only the stubs from the part's pads (and the vias at their
+    // ends) and what clashes with the moved pads go; the stitching below joins the pads again.
     fp = Doc.libFp(d, p);
+    clr9 = Drc.lookup(tbl, "c", onm);
+    pl = [];
+    old = [];
+    nets = [onm];
     for pad in fp.get("pads") {
+        q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+        old.add([q.get(0), q.get(1)]);
+        pl.add([(q.get(0) + dx), (q.get(1) + dy), ((Math.max(pad.get("w"), pad.get("h")) / 2.0) + clr9), Sync.padCopper(pad, p.get("bside"))]);
         ni = Net.padNet(d, pj, pad.get("num"));
         if (ni >= 0) { x = ("" + Net.netName(d, ni)); if ((x != "") and (not hasName(nets, x))) { nets.add(x); } }
     }
+    sig = [];
+    for x in nets { if (not inAnyZone(d, x)) { sig.add(x); } }
+    keepT = [];
+    ends = [];
     for t in d.get("tracks") {
         x = ("" + t.get("net"));
-        if (not hasName(nets, x)) {
-            if (Geo.segSeg(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"), nb.get(0), nb.get(1), nb.get(2), nb.get(1)) < 0.001) { nets.add(x); }
-            else { if (inBox2(t.get("x1"), t.get("y1"), nb) or (inBox2(t.get("x2"), t.get("y2"), nb) or segCrossBox(t, nb))) { nets.add(x); } }
+        hit = false;
+        if (not hasName(sig, x)) {
+            for c in pl {
+                if ((not hit) and Sync.layerMatch(c.get(3), t.get("layer"))) {
+                    if (Geo.ptSeg(c.get(0), c.get(1), t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2")) < (c.get(2) + (t.get("w") / 2.0))) { hit = true; }
+                }
+            }
         }
+        pz = inAnyZone(d, x);
+        if (pz) {
+            for o in old {
+                if (Geo.dist(o.get(0), o.get(1), t.get("x1"), t.get("y1")) < 0.02) { hit = true; ends.add([t.get("x2"), t.get("y2"), x]); }
+                if (Geo.dist(o.get(0), o.get(1), t.get("x2"), t.get("y2")) < 0.02) { hit = true; ends.add([t.get("x1"), t.get("y1"), x]); }
+            }
+        }
+        if (hit and ((not pz) and (not hasName(sig, x)))) { sig.add(x); }
+        keepT.add(not (hit and pz));
     }
-    for v in d.get("vias") { x = ("" + v.get("net")); if ((not hasName(nets, x)) and inBox2(v.get("x"), v.get("y"), nb)) { nets.add(x); } }
-    for x in nets { if (isFixed(st, d, Net.netIndex(d, x))) { return false; } }
+    keepV = [];
+    for v in d.get("vias") {
+        x = ("" + v.get("net"));
+        hit = false;
+        for c in pl { if (Geo.dist(c.get(0), c.get(1), v.get("x"), v.get("y")) < (c.get(2) + (v.get("dia") / 2.0))) { hit = true; } }
+        pz = inAnyZone(d, x);
+        if (pz) { for e in ends { if ((e.get(2) == x) and (Geo.dist(e.get(0), e.get(1), v.get("x"), v.get("y")) < 0.02)) { hit = true; } } }
+        if (hit and ((not pz) and (not hasName(sig, x)))) { sig.add(x); }
+        keepV.add(not (hit and pz));
+    }
+    for x in sig { if (isFixed(st, d, Net.netIndex(d, x))) { return false; } }
     p.set("bx", (ox + dx));
     p.set("by", (oy + dy));
+    compact(d, "tracks", keepT);
+    compact(d, "vias", keepV);
+    nets = sig;
     for x in nets { ripNet(d, x); }
     sync(d);
     if (not empty(d.get("zones"))) { Zones.fillAll(d); sync(d); }
     Drc.buildObs(d, oid, tbl);
     if (not empty(d.get("zones"))) { fanout(d, oid, tbl); }
     pads = Rats.padList(d);
-    sig = [];
-    for x in nets { if (not inAnyZone(d, x)) { sig.add(x); } }
     // the open net first, then the rest negotiated together, what is left routed one by one
     negNets(d, st, sig, pads);
     for x in sig { relayNet(d, st, x, Net.netIndex(d, x), pads, false, [], 0.0); }
@@ -2406,10 +2439,11 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
 
 fn mgWhy(st: Data, k: String) {
     m = st.get("mgWhy");
-    if (empty(m)) { m = {}; st.set("mgWhy", m); }
+    if (empty(m)) { m = {}; }
     n = m.get(k);
     if (empty(n)) { n = 0; }
     m.set(k, (n + 1));
+    st.set("mgWhy", m);
 }
 
 // after the last passes: pads the new fill no longer reaches get a stub and a via again; if that leaves more open than before them, they are undone
