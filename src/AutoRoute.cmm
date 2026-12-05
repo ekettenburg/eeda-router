@@ -1624,9 +1624,16 @@ fn nudgeOK(d: Data, pj: Int, dx: Float, dy: Float, bbB: List) -> Bool {
     return true;
 }
 
+// design rule messages about tracks and vias (the router's own copper)
 fn drcCount(d: Data, st: Data) -> Int {
     Drc.buildObs(d, st.get("oid"), st.get("tbl"));
-    return Drc.check(d, st.get("oid"), st.get("tbl")).length();
+    Obs.ignore2(-1);
+    n = 0;
+    for e in Drc.check(d, st.get("oid"), st.get("tbl")) {
+        mm = ("" + e.get("msg"));
+        if ((mm.indexOf("track") >= 0) or (mm.indexOf("via") >= 0)) { n++; }
+    }
+    return n;
 }
 
 fn nudgePass(d: Data, st: Data) {
@@ -2066,6 +2073,16 @@ fn unvia(d: Data, st: Data) -> Int {
                     ok = relayNet(d, st, nb, nbi, pads, false, [], 0.0);
                 }
             }
+            // a ripped net that would not go back alone: the ripped nets negotiated together, then laid one by one
+            if ((not ok) and ((ripped.length() > 0) and (st.get("opts").get("nounvNeg") != true))) {
+                if (netOpen(d, [nm], pads) == 0) {
+                    Drc.buildObs(d, oid, tbl);
+                    negNets(d, st, ripped, pads);
+                    ok = true;
+                    for nb in ripped { if (ok) { ok = relayNet(d, st, nb, Net.netIndex(d, nb), pads, false, [], 0.0); } }
+                    if (ok) { ok = (netOpen(d, ripped, pads) == 0); }
+                }
+            }
             nvAll1 = d.get("vias").length();
             lenAll1 = trackLen(d);
             open1 = 0;
@@ -2237,7 +2254,7 @@ fn mergeStitch(d: Data, st: Data) -> Int {
     sync(d);
     Drc.buildObs(d, oid, tbl);
     open0 = Rats.compute(d).length();
-    drc0 = Drc.check(d, oid, tbl).length();
+    drc0 = drcCount(d, st);
     pads = Rats.padList(d);
     // the candidates: (via x, y, net) of pour-net vias with a single stub that ends on a pad of the net
     todo = [];
@@ -2266,7 +2283,7 @@ fn mergeStitch(d: Data, st: Data) -> Int {
     sync(d);
     Drc.buildObs(d, oid, tbl);
     st.set("vias", d.get("vias").length());
-    st.get("log").add(J(["stitch merge: ", todo.length(), " pour vias, ", saved, " removed, ms ", (Host.ticks() - t0)]));
+    st.get("log").add(J(["stitch merge: ", todo.length(), " pour vias, ", saved, " removed, ms ", (Host.ticks() - t0), " ", Json.encode(st.get("mgWhy"))]));
     return saved;
 }
 
@@ -2278,7 +2295,7 @@ fn mergeCheck(d: Data, st: Data, open0: Int, drc0: Int, n: Int) -> Int {
     sync(d);
     Drc.buildObs(d, oid, tbl);
     o1 = Rats.compute(d).length();
-    d1 = Drc.check(d, oid, tbl).length();
+    d1 = drcCount(d, st);
     if (st.get("opts").get("dbg") == true) { st.get("log").add(J(["merge group ", n, " open ", open0, "->", o1, " drc ", drc0, "->", d1])); }
     if ((o1 <= open0) and (d1 <= drc0)) { return n; }
     restore(d, "mgSnap");
@@ -2310,7 +2327,7 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
         }
         k++;
     }
-    if (nt != 1) { return false; }
+    if (nt != 1) { mgWhy(st, J(["tracks@via ", nt])); return false; }
     t = d.get("tracks").get(ti);
     ex = t.get("x1");
     ey = t.get("y1");
@@ -2320,7 +2337,7 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
     pd0 = -1;
     k = 0;
     for pd in pads { if ((pd0 < 0) and ((pd.get(7) == ni) and (Geo.dist(pd.get(2), pd.get(3), ex, ey) < 0.02))) { pd0 = k; } k++; }
-    if (pd0 < 0) { return false; }
+    if (pd0 < 0) { mgWhy(st, "no pad end"); return false; }
     // nothing else of the net on the pad end (a pad with routing of its own is left alone)
     nt = 0;
     for t2 in d.get("tracks") {
@@ -2328,7 +2345,7 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
             if ((Geo.dist(t2.get("x1"), t2.get("y1"), ex, ey) < 0.02) or (Geo.dist(t2.get("x2"), t2.get("y2"), ex, ey) < 0.02)) { nt++; }
         }
     }
-    if (nt != 1) { return false; }
+    if (nt != 1) { mgWhy(st, "pad routed"); return false; }
     // targets: other vias of the net, through-hole pads of the net, nearest first
     tg = [];
     k = 0;
@@ -2347,7 +2364,7 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
         }
         k++;
     }
-    if (tg.length() == 0) { return false; }
+    if (tg.length() == 0) { mgWhy(st, "no target"); return false; }
     w = t.get("w");
     clr = Drc.lookup(tbl, "c", nm);
     // take the via and the stub out of the obstacle store, then look for a free straight stub
@@ -2363,10 +2380,16 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
         k = 0;
         for c in tg { if (c.get(0) < tg.get(bi).get(0)) { bi = k; } k++; }
         c = tg.get(bi);
-        if (Obs.free(oid, ly, ni, ex, ey, c.get(1), c.get(2), (w / 2.0), clr, 0)) {
+        pts = [];
+        if (Obs.free(oid, ly, ni, ex, ey, c.get(1), c.get(2), (w / 2.0), clr, 0)) { pts = [ex, ey, c.get(1), c.get(2)]; }
+        else {
+            m = dogleg(oid, ly, ni, ex, ey, c.get(1), c.get(2), (w / 2.0), clr);
+            if (not empty(m)) { pts = [ex, ey, m.get(0), m.get(1), c.get(1), c.get(2)]; }
+        }
+        if (pts.length() > 0) {
             compact(d, "vias", keepV);
             compact(d, "tracks", keepT);
-            addTracks(d, oid, tbl, ly, [ex, ey, c.get(1), c.get(2)], nm, ni, w, clr);
+            addTracks(d, oid, tbl, ly, pts, nm, ni, w, clr);
             sync(d);
             Drc.buildObs(d, oid, tbl);
             used = true;
@@ -2377,7 +2400,16 @@ fn mergeOne(d: Data, st: Data, tv: List, pads: List, mm: Float) -> Bool {
             tg = tg2;
         }
     }
+    if (not used) { mgWhy(st, "blocked"); }
     return used;
+}
+
+fn mgWhy(st: Data, k: String) {
+    m = st.get("mgWhy");
+    if (empty(m)) { m = {}; st.set("mgWhy", m); }
+    n = m.get(k);
+    if (empty(n)) { n = 0; }
+    m.set(k, (n + 1));
 }
 
 // after the last passes: pads the new fill no longer reaches get a stub and a via again; if that leaves more open than before them, they are undone
