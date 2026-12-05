@@ -2069,6 +2069,7 @@ fn unvia(d: Data, st: Data) -> Int {
     oid = st.get("oid");
     fx = fixedOf(st);
     t0 = Host.ticks();
+    if (not empty(st.get("uvT0"))) { t0 = st.get("uvT0"); }
     pads = Rats.padList(d);
     todo = [];
     for v in d.get("vias") {
@@ -2077,7 +2078,7 @@ fn unvia(d: Data, st: Data) -> Int {
     }
     saved = 0;
     tried = 0;
-    lim = 60000.0;
+    lim = 300000.0;
     if (not empty(st.get("opts").get("unviaMs"))) { lim = st.get("opts").get("unviaMs"); }
     perMm = 10.0;
     if (not empty(st.get("opts").get("unviaMm"))) { perMm = st.get("opts").get("unviaMm"); }
@@ -2259,7 +2260,12 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         pv = pruneVias(d, fixedOf(st));
         if (pv > 0) { st.get("log").add(J(["pruned ", pv, " vias that joined nothing"])); st.set("vias", (st.get("vias") - pv)); }
         drcLog(d, st, "before unvia");
-        if (st.get("opts").get("nounvia") != true) { unvia(d, st); }
+        if (st.get("opts").get("nounvia") != true) {
+            // sweeps over the vias while one saves some and the time lasts (unviaMs counts from the first)
+            st.set("uvT0", Host.ticks());
+            uvSw = 0;
+            while ((uvSw < 4) and (unvia(d, st) > 0)) { uvSw++; }
+        }
         drcLog(d, st, "after unvia");
         if (st.get("opts").get("notaper") != true) { taper(d, st); }
         drcLog(d, st, "after taper");
@@ -2281,7 +2287,7 @@ fn mergeStitch(d: Data, st: Data) -> Int {
     oid = st.get("oid");
     t0 = Host.ticks();
     mm = st.get("opts").get("mergeMm");
-    if (empty(mm)) { mm = 3.0; }
+    if (empty(mm)) { mm = 5.0; }
     fx = fixedOf(st);
     Zones.fillAll(d);
     sync(d);
